@@ -1,0 +1,298 @@
+/**
+ * The `handroll` CLI, as a library. `bin.js` is a thin wrapper around run().
+ *
+ *   handroll user create <username>
+ *   handroll user set-password <username>
+ *   handroll user reset-totp <username>
+ *   handroll user disable <username>
+ *   handroll user delete <username>
+ *   handroll scaffold [--dir .] [--force] [--no-google]
+ *   handroll migrate
+ *
+ * Password comes from the tty, or from stdin with --password-stdin.
+ */
+import { spawnSync } from 'node:child_process'
+import { createInterface } from 'node:readline'
+import process from 'node:process'
+import { createPostgresStore } from '../postgres/index.js'
+import type { PostgresStore } from '../postgres/index.js'
+import {
+  createUser, deleteUser, disableUser, findUser, resetTotp, setPassword,
+} from '../postgres/admin.js'
+import type { AdminContext } from '../postgres/admin.js'
+import { scaffold } from './scaffold.js'
+
+export const USAGE = `handroll — hand-rolled OAuth 2.1 + identity for a single-user app
+
+usage:
+  handroll user create <username>          make the account and print its TOTP enrolment
+  handroll user set-password <username>    change the password, revoke live sessions
+  handroll user reset-totp <username>      new authenticator secret
+  handroll user disable <username>         disable, revoke sessions and tokens
+  handroll user delete <username>          remove the account and its login history
+  handroll migrate                         apply the auth schema (idempotent)
+  handroll scaffold                        write the route files, wiring and .env.example
+
+options:
+  --password-stdin        read the password from stdin instead of the tty
+  --db-url <url>          connection string (else HANDROLL_DB_URL / C4_DB_URL / DATABASE_URL)
+  --schema <name>         schema holding the tables (default: auth)
+  --totp-issuer <name>    what the authenticator app shows (default: C4)
+  --dir <path>            scaffold: project root (default: .)
+  --force                 scaffold: overwrite files that already exist
+  --no-google             scaffold: leave out the "Continue with Google" routes
+  --json                  machine-readable output where it makes sense
+
+environment:
+  HANDROLL_DB_URL / C4_DB_URL / DATABASE_URL       where the auth schema lives
+  HANDROLL_SESSION_SECRET / NUXT_AUTH_SESSION_SECRET
+        the same secret the server runs with; it keys the TOTP secret at rest
+`
+
+export interface ParsedArgs {
+  positional: string[]
+  flags: Set<string>
+  values: Record<string, string>
+}
+
+const VALUE_FLAGS = new Set(['--db-url', '--schema', '--totp-issuer', '--dir'])
+
+export function parseArgs(argv: string[]): ParsedArgs {
+  const positional: string[] = []
+  const flags = new Set<string>()
+  const values: Record<string, string> = {}
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]
+    if (VALUE_FLAGS.has(a)) {
+      values[a.replace(/^--/, '')] = argv[++i] ?? ''
+      continue
+    }
+    if (a.startsWith('--')) {
+      flags.add(a)
+      continue
+    }
+    positional.push(a)
+  }
+  return { positional, flags, values }
+}
+
+export class CliError extends Error {}
+
+function die(message: string): never {
+  throw new CliError(message)
+}
+
+export function dbUrl(args: ParsedArgs): string {
+  const url = args.values['db-url']
+    || process.env.HANDROLL_DB_URL
+    || process.env.C4_DB_URL
+    || process.env.DATABASE_URL
+  if (!url) die('no database url (pass --db-url, or set HANDROLL_DB_URL / C4_DB_URL / DATABASE_URL)')
+  return url
+}
+
+export function sessionSecret(): string {
+  const secret = process.env.HANDROLL_SESSION_SECRET || process.env.NUXT_AUTH_SESSION_SECRET
+  if (!secret) die('HANDROLL_SESSION_SECRET (or NUXT_AUTH_SESSION_SECRET) is not set; it keys the TOTP secret at rest')
+  return secret
+}
+
+async function readPassword(prompt: string, stdinMode: boolean): Promise<string> {
+  if (stdinMode) {
+    const chunks: Buffer[] = []
+    for await (const chunk of process.stdin) chunks.push(chunk as Buffer)
+    const value = Buffer.concat(chunks).toString('utf8').replace(/\r?\n$/, '')
+    if (!value) die('no password on stdin')
+    return value
+  }
+  if (!process.stdin.isTTY) die('no tty; pass the password with --password-stdin')
+
+  const rl: any = createInterface({ input: process.stdin, output: process.stdout, terminal: true })
+  // Suppress the echo so the password never lands in the scrollback.
+  const onData = () => { rl.output.write(`\x1B[2K\r${prompt}`) }
+  rl.output.write(prompt)
+  rl.input.on('data', onData)
+  const value: string = await new Promise(resolve => rl.question('', resolve))
+  rl.input.off('data', onData)
+  rl.output.write('\n')
+  rl.close()
+  if (!value) die('empty password')
+  return value
+}
+
+async function promptTwice(stdinMode: boolean): Promise<string> {
+  const first = await readPassword('password: ', stdinMode)
+  if (stdinMode) return first
+  const second = await readPassword('confirm : ', stdinMode)
+  if (first !== second) die('passwords do not match')
+  return first
+}
+
+function printEnrolment(user: string, base32: string, uri: string, log: (s: string) => void): void {
+  log('')
+  log(`TOTP enrolment for ${user} — add this to your authenticator now, it is not shown again:`)
+  log('')
+  // Draw a scannable QR when qrencode is on the box (apt install qrencode).
+  try {
+    const qr = spawnSync('qrencode', ['-t', 'ANSIUTF8', uri], { encoding: 'utf8' })
+    if (qr.status === 0 && qr.stdout) log(qr.stdout)
+  }
+  catch {
+    // no qrencode; the URI below is enough
+  }
+  log(`  ${uri}`)
+  log('')
+  log(`  secret (base32): ${base32}`)
+  log('')
+}
+
+function openStore(args: ParsedArgs): PostgresStore {
+  return createPostgresStore({
+    url: dbUrl(args),
+    schema: args.values.schema,
+    options: { max: 2, idle_timeout: 5, connect_timeout: 10, onnotice: () => {} },
+  })
+}
+
+async function userCommand(args: ParsedArgs, log: (s: string) => void): Promise<void> {
+  const sub = args.positional[1]
+  const username = (args.positional[2] ?? '').trim().toLowerCase()
+  const stdinMode = args.flags.has('--password-stdin')
+
+  if (!sub) die('usage: handroll user <create|set-password|reset-totp|disable|delete> <username>')
+  if (!username) die(`usage: handroll user ${sub} <username>`)
+
+  const store = openStore(args)
+  try {
+    const ctx: AdminContext = {
+      store,
+      sessionSecret: '',
+      totpIssuer: args.values['totp-issuer'],
+    }
+
+    switch (sub) {
+      case 'create': {
+        ctx.sessionSecret = sessionSecret()
+        if (await findUser(store, username)) die(`user ${username} already exists`)
+        const password = await promptTwice(stdinMode)
+        const { id, base32, uri } = await createUser(ctx, username, password)
+        log(`created ${username} (${id})`)
+        printEnrolment(username, base32, uri, log)
+        return
+      }
+      case 'set-password': {
+        const user = await findUser(store, username)
+        if (!user) die(`no such user: ${username}`)
+        const password = await promptTwice(stdinMode)
+        const { revokedSessions } = await setPassword(ctx, user, password)
+        log(`password updated for ${username}; ${revokedSessions} session(s) revoked`)
+        return
+      }
+      case 'reset-totp': {
+        ctx.sessionSecret = sessionSecret()
+        const user = await findUser(store, username)
+        if (!user) die(`no such user: ${username}`)
+        const { base32, uri } = await resetTotp(ctx, user)
+        log(`TOTP reset for ${username}`)
+        printEnrolment(username, base32, uri, log)
+        return
+      }
+      case 'disable': {
+        const user = await findUser(store, username)
+        if (!user) die(`no such user: ${username}`)
+        const { sessions, tokens } = await disableUser(store, user)
+        log(`disabled ${username}; revoked ${sessions} session(s) and ${tokens} token(s)`)
+        return
+      }
+      case 'delete': {
+        const user = await findUser(store, username)
+        if (!user) die(`no such user: ${username}`)
+        await deleteUser(store, user)
+        log(`deleted ${username}`)
+        return
+      }
+      default:
+        die(`unknown user command: ${sub}`)
+    }
+  }
+  finally {
+    await store.close()
+  }
+}
+
+export interface RunOptions {
+  argv?: string[]
+  log?: (s: string) => void
+}
+
+/** Returns the process exit code. Throws nothing a caller has to catch. */
+export async function run(opts: RunOptions = {}): Promise<number> {
+  const argv = opts.argv ?? process.argv.slice(2)
+  const log = opts.log ?? ((s: string) => console.log(s))
+  const args = parseArgs(argv)
+  const command = args.positional[0]
+
+  if (!command || args.flags.has('--help') || args.flags.has('-h') || command === 'help') {
+    log(USAGE)
+    return command ? 0 : 1
+  }
+
+  try {
+    switch (command) {
+      case 'user':
+        await userCommand(args, log)
+        return 0
+
+      case 'migrate': {
+        const store = openStore(args)
+        try {
+          await store.migrate()
+          log(`applied the handroll schema (${store.schemaName})`)
+        }
+        finally {
+          await store.close()
+        }
+        return 0
+      }
+
+      case 'scaffold': {
+        const result = scaffold({
+          dir: args.values.dir,
+          force: args.flags.has('--force'),
+          google: !args.flags.has('--no-google'),
+        })
+        if (args.flags.has('--json')) {
+          log(JSON.stringify(result, null, 2))
+          return 0
+        }
+        log(`scaffolded into ${result.root}`)
+        for (const f of result.written) log(`  wrote   ${f}`)
+        for (const f of result.skipped) log(`  kept    ${f} (already there; --force to overwrite)`)
+        log('')
+        log('next: fill in .env.example, run `handroll migrate`, then `handroll user create <you>`.')
+        return 0
+      }
+
+      // Kept so `handroll create kc` still does the obvious thing.
+      case 'create':
+      case 'set-password':
+      case 'reset-totp':
+      case 'disable':
+      case 'delete':
+        await userCommand({ ...args, positional: ['user', ...args.positional] }, log)
+        return 0
+
+      default:
+        console.error(`error: unknown command: ${command}`)
+        console.error(USAGE)
+        return 1
+    }
+  }
+  catch (err: any) {
+    console.error(`error: ${err?.message ?? err}`)
+    return 1
+  }
+}
+
+export { scaffold, scaffoldFiles } from './scaffold.js'
+export type { ScaffoldOptions, ScaffoldResult } from './scaffold.js'

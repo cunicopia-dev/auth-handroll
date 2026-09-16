@@ -1,0 +1,183 @@
+/**
+ * The authorization endpoint's brain. GET /oauth/authorize and
+ * POST /oauth/consent both run this, because the consent POST carries the
+ * same attacker-reachable parameters and has to re-validate all of them —
+ * the hidden fields in a form are input, not state.
+ *
+ * The one rule worth stating out loud: errors only travel back to a
+ * redirect_uri once the client and that redirect_uri have been proven. Before
+ * that point an error page is the only safe answer, because redirecting is
+ * how you turn an authorization server into an open redirector.
+ */
+import { scopeNames } from '../config.js'
+import type { AuthRuntime } from '../runtime.js'
+import type { AuthUser } from '../store/index.js'
+import { CODE_PREFIX, hashToken, mintSecret } from '../tokens.js'
+import { redirectUriMatches, resolveClient } from './clients.js'
+import type { ResolvedClient } from './clients.js'
+import { parseScope, scopesCover } from './scopes.js'
+
+export interface AuthorizeParams {
+  responseType: string
+  clientId: string
+  redirectUri: string
+  scope: string
+  state: string
+  codeChallenge: string
+  codeChallengeMethod: string
+  resource: string
+}
+
+export function readAuthorizeParams(src: Record<string, any>): AuthorizeParams {
+  const s = (k: string) => String(src[k] ?? '').trim()
+  return {
+    responseType: s('response_type'),
+    clientId: s('client_id'),
+    redirectUri: s('redirect_uri'),
+    scope: s('scope'),
+    state: s('state'),
+    codeChallenge: s('code_challenge'),
+    codeChallengeMethod: s('code_challenge_method'),
+    resource: s('resource'),
+  }
+}
+
+/** The authorize parameters, echoed into the consent form. */
+export function authorizeFields(p: AuthorizeParams): Record<string, string> {
+  return {
+    response_type: p.responseType,
+    client_id: p.clientId,
+    redirect_uri: p.redirectUri,
+    scope: p.scope,
+    state: p.state,
+    code_challenge: p.codeChallenge,
+    code_challenge_method: p.codeChallengeMethod,
+    resource: p.resource,
+  }
+}
+
+export type ValidatedAuthorize =
+  | {
+      ok: true
+      client: ResolvedClient
+      redirectUri: string
+      scopes: string[]
+      params: AuthorizeParams
+    }
+  /** Unsafe to redirect: show an HTML page instead. */
+  | { ok: false, fatal: true, title: string, message: string, detail?: string }
+  /** Safe to redirect: the client and redirect_uri checked out. */
+  | { ok: false, fatal: false, redirectUri: string, error: string, description: string, state: string }
+
+export async function validateAuthorize(rt: AuthRuntime, params: AuthorizeParams): Promise<ValidatedAuthorize> {
+  const cfg = rt.config
+
+  const resolved = await resolveClient(rt, params.clientId)
+  if (!resolved.ok) {
+    return {
+      ok: false,
+      fatal: true,
+      title: 'Unknown client',
+      message: resolved.error,
+      detail: params.clientId ? `client_id: ${params.clientId}` : undefined,
+    }
+  }
+  const client = resolved.client
+
+  if (!params.redirectUri) {
+    return { ok: false, fatal: true, title: 'Bad request', message: 'redirect_uri is required.' }
+  }
+  if (!redirectUriMatches(client, params.redirectUri, cfg.redirectOrigins)) {
+    return {
+      ok: false,
+      fatal: true,
+      title: 'Bad redirect URI',
+      message: 'That redirect_uri is not registered for this client.',
+      detail: `redirect_uri: ${params.redirectUri}`,
+    }
+  }
+
+  // From here every failure is a redirect with an error code.
+  const bounce = (error: string, description: string): ValidatedAuthorize =>
+    ({ ok: false, fatal: false, redirectUri: params.redirectUri, error, description, state: params.state })
+
+  if (params.responseType !== 'code') {
+    return bounce('unsupported_response_type', 'only response_type=code is supported')
+  }
+  if (!params.codeChallenge) {
+    return bounce('invalid_request', 'code_challenge is required (PKCE)')
+  }
+  if (params.codeChallengeMethod !== 'S256') {
+    return bounce('invalid_request', 'code_challenge_method must be S256')
+  }
+  if (params.resource && params.resource.replace(/\/+$/, '') !== cfg.resource) {
+    return bounce('invalid_target', `resource must be ${cfg.resource}`)
+  }
+
+  const scopes = parseScope(params.scope, scopeNames(cfg), cfg.defaultScopes)
+  if (!scopes.ok) {
+    return bounce('invalid_scope', `unknown scope: ${scopes.unknown}`)
+  }
+
+  return { ok: true, client, redirectUri: params.redirectUri, scopes: scopes.scopes, params }
+}
+
+/** Has this user already said yes to at least these scopes for this client? */
+export async function hasConsent(rt: AuthRuntime, userId: string, clientId: string, scopes: string[]): Promise<boolean> {
+  const consent = await rt.store.getConsent(userId, clientId)
+  return Boolean(consent && scopesCover(consent.scopes, scopes))
+}
+
+/**
+ * Mint an authorization code and return the URL to redirect the browser to.
+ * The code is 60s-lived, single use, and bound to the client, the redirect
+ * URI, the scopes, the PKCE challenge and the resource.
+ */
+export async function issueCode(rt: AuthRuntime, opts: {
+  user: AuthUser
+  client: ResolvedClient
+  redirectUri: string
+  scopes: string[]
+  params: AuthorizeParams
+  ip: string | null
+}): Promise<string> {
+  const cfg = rt.config
+  const store = rt.store
+  const code = mintSecret(CODE_PREFIX)
+
+  await store.insertCode({
+    codeHash: hashToken(code),
+    clientId: opts.client.clientId,
+    userId: opts.user.id,
+    redirectUri: opts.redirectUri,
+    scopes: opts.scopes,
+    codeChallenge: opts.params.codeChallenge,
+    codeChallengeMethod: 'S256',
+    resource: opts.params.resource ? opts.params.resource.replace(/\/+$/, '') : cfg.resource,
+    expiresAt: new Date(Date.now() + cfg.lifetimes.codeMs),
+  })
+
+  await store.logEvent({
+    kind: 'code_issued',
+    userId: opts.user.id,
+    clientId: opts.client.clientId,
+    ip: opts.ip,
+    detail: { scopes: opts.scopes },
+  })
+
+  const url = new URL(opts.redirectUri)
+  url.searchParams.set('code', code)
+  if (opts.params.state) url.searchParams.set('state', opts.params.state)
+  url.searchParams.set('iss', cfg.issuer)
+  return url.toString()
+}
+
+/** Build the redirect for an authorization error (RFC 6749 §4.1.2.1). */
+export function errorRedirect(rt: AuthRuntime, redirectUri: string, error: string, description: string, state: string): string {
+  const url = new URL(redirectUri)
+  url.searchParams.set('error', error)
+  if (description) url.searchParams.set('error_description', description)
+  if (state) url.searchParams.set('state', state)
+  url.searchParams.set('iss', rt.config.issuer)
+  return url.toString()
+}
