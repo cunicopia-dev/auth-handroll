@@ -1,0 +1,134 @@
+/**
+ * Small h3 helpers shared by the auth routes. Everything is imported from
+ * 'h3' by name — this package never relies on Nitro auto-imports.
+ */
+import {
+  getMethod,
+  getRequestHeader,
+  getRequestProtocol,
+  readBody,
+  setResponseHeader,
+  setResponseStatus,
+} from 'h3'
+import type { H3Event } from 'h3'
+
+export function noStore(event: H3Event): void {
+  setResponseHeader(event, 'Cache-Control', 'no-store')
+  setResponseHeader(event, 'Pragma', 'no-cache')
+}
+
+/**
+ * CORS for the endpoints a browser-based client calls directly: the metadata
+ * documents and the token / register / revoke endpoints. These carry no
+ * cookies and authenticate with PKCE + the request body, so `*` is correct
+ * here and would not be on a cookie-authenticated route.
+ */
+export function cors(event: H3Event): void {
+  setResponseHeader(event, 'Access-Control-Allow-Origin', '*')
+  setResponseHeader(event, 'Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+  setResponseHeader(event, 'Access-Control-Allow-Headers', 'Content-Type, Authorization, MCP-Protocol-Version')
+  setResponseHeader(event, 'Access-Control-Max-Age', 600)
+}
+
+/** Answer a CORS preflight. Returns true when the request is done. */
+export function handledPreflight(event: H3Event): boolean {
+  if (getMethod(event) !== 'OPTIONS') return false
+  cors(event)
+  setResponseStatus(event, 204)
+  return true
+}
+
+/**
+ * True when the request reached us over TLS (directly or via a proxy).
+ * Decides the Secure flag on the session cookie, so getting it wrong either
+ * leaks the cookie over http or stops it being sent at all.
+ *
+ * `event.context.publicRequest` is set by the host app's own ingress
+ * middleware, if it has one. When it is set, the issuer says what the public
+ * host speaks.
+ */
+export function isHttps(event: H3Event, issuer: string): boolean {
+  const proto = (getRequestHeader(event, 'x-forwarded-proto') || '').split(',')[0].trim().toLowerCase()
+  if (proto) return proto === 'https'
+  if (event.context.publicRequest === true) {
+    try {
+      return new URL(String(issuer || '')).protocol === 'https:'
+    }
+    catch {
+      return true
+    }
+  }
+  return getRequestProtocol(event) === 'https'
+}
+
+/** First X-Forwarded-For entry, else the socket address. */
+export function clientIp(event: H3Event): string | null {
+  const xff = getRequestHeader(event, 'x-forwarded-for')
+  if (xff) {
+    const first = xff.split(',')[0].trim()
+    if (first) return first
+  }
+  return event.node?.req?.socket?.remoteAddress ?? null
+}
+
+export function userAgent(event: H3Event): string | null {
+  return (getRequestHeader(event, 'user-agent') || '').slice(0, 500) || null
+}
+
+/**
+ * Body of a token-style endpoint: form-encoded per RFC 6749, but every MCP
+ * client we have met also tries JSON, so accept both.
+ */
+export async function readFormOrJson(event: H3Event): Promise<Record<string, string>> {
+  const ctype = (getRequestHeader(event, 'content-type') || '').split(';')[0].trim().toLowerCase()
+  const out: Record<string, string> = {}
+  if (ctype === 'application/json') {
+    const body = await readBody(event).catch(() => null)
+    if (body && typeof body === 'object') {
+      for (const [k, v] of Object.entries(body as Record<string, any>)) {
+        if (v === null || v === undefined) continue
+        out[k] = Array.isArray(v) ? v.join(' ') : String(v)
+      }
+    }
+    return out
+  }
+  const raw = await readBody(event).catch(() => null)
+  if (typeof raw === 'string') {
+    for (const [k, v] of new URLSearchParams(raw)) out[k] = v
+    return out
+  }
+  if (raw && typeof raw === 'object') {
+    for (const [k, v] of Object.entries(raw as Record<string, any>)) {
+      if (v === null || v === undefined) continue
+      out[k] = Array.isArray(v) ? String(v[0]) : String(v)
+    }
+  }
+  return out
+}
+
+/**
+ * Where the login form may send the browser afterwards.
+ *
+ * Only a same-origin path back into an authorize request. Anything absolute,
+ * protocol-relative, or pointing somewhere else in the app is dropped rather
+ * than rejected — login still succeeds, it just lands on the dashboard.
+ */
+export function safeReturnTo(raw: unknown): string | null {
+  const value = String(raw ?? '')
+  if (!value.startsWith('/oauth/authorize')) return null
+  if (value.startsWith('//')) return null
+  if (/[\r\n]/.test(value)) return null
+  const next = value.slice('/oauth/authorize'.length)
+  // /oauth/authorize, /oauth/authorize?… — but not /oauth/authorizeevil
+  if (next && next[0] !== '?') return null
+  return value
+}
+
+export function html(event: H3Event, body: string, status = 200): string {
+  setResponseStatus(event, status)
+  setResponseHeader(event, 'Content-Type', 'text/html; charset=utf-8')
+  setResponseHeader(event, 'X-Frame-Options', 'DENY')
+  setResponseHeader(event, 'Referrer-Policy', 'no-referrer')
+  noStore(event)
+  return body
+}

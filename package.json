@@ -1,0 +1,71 @@
+{
+  "name": "handroll",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "A hand-rolled OAuth 2.1 authorization server and identity layer for a single-user Nuxt/Nitro app.",
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=22"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./postgres": {
+      "types": "./dist/postgres/index.d.ts",
+      "import": "./dist/postgres/index.js"
+    },
+    "./h3": {
+      "types": "./dist/h3/index.d.ts",
+      "import": "./dist/h3/index.js"
+    },
+    "./ui": {
+      "types": "./dist/ui/index.d.ts",
+      "import": "./dist/ui/index.js"
+    },
+    "./conformance": {
+      "types": "./dist/conformance/index.d.ts",
+      "import": "./dist/conformance/index.js"
+    },
+    "./cli": {
+      "types": "./dist/cli/index.d.ts",
+      "import": "./dist/cli/index.js"
+    },
+    "./migrations/auth.sql": "./migrations/auth.sql",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "handroll": "./dist/cli/bin.js",
+    "handroll-conform": "./dist/conformance/bin.js"
+  },
+  "files": [
+    "dist",
+    "migrations",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test --experimental-strip-types --no-warnings tests/*.test.ts"
+  },
+  "peerDependencies": {
+    "h3": "^1.15.0",
+    "postgres": "^3.4.0"
+  },
+  "peerDependenciesMeta": {
+    "postgres": {
+      "optional": true
+    }
+  },
+  "dependencies": {
+    "@node-rs/argon2": "^2.2.1",
+    "otpauth": "^9.5.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "h3": "^1.15.11",
+    "postgres": "^3.4.9",
+    "typescript": "^5.7.3"
+  }
+}
