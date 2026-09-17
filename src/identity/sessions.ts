@@ -46,6 +46,15 @@ export async function createUserSession(rt: AuthRuntime, event: H3Event, user: A
 export async function readSession(rt: AuthRuntime, event: H3Event): Promise<ActiveSession | null> {
   const raw = getCookie(event, rt.config.cookies.session)
   if (!raw) return null
+  return readSessionByToken(rt, raw)
+}
+
+/**
+ * Same check from a raw cookie value. For places that hold headers but no
+ * H3Event, such as a WebSocket upgrade hook.
+ */
+export async function readSessionByToken(rt: AuthRuntime, raw: string): Promise<ActiveSession | null> {
+  if (!raw) return null
 
   const store = rt.store
   const session = await store.getSessionByTokenHash(hashToken(raw))

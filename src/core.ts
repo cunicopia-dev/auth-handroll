@@ -21,7 +21,7 @@ import { resolveConfig } from './config.js'
 import type { AuthConfig, AuthConfigOptions } from './config.js'
 import { createHandlers } from './h3/index.js'
 import type { AuthHandlers } from './h3/index.js'
-import { readSession } from './identity/sessions.js'
+import { readSession, readSessionByToken } from './identity/sessions.js'
 import type { ActiveSession } from './identity/sessions.js'
 import { getSession, requireBearer, requireSession } from './resource/index.js'
 import type { AuthContext, RequireBearerOptions } from './resource/index.js'
@@ -53,6 +53,8 @@ export interface Auth {
   getSession(event: H3Event): Promise<ActiveSession | null>
   /** Alias of getSession, kept because that is what most call sites are named after. */
   readSession(event: H3Event): Promise<ActiveSession | null>
+  /** Same check from a raw session-cookie value; for WebSocket upgrade hooks and other places without an H3Event. */
+  readSessionByToken(raw: string): Promise<ActiveSession | null>
   /** Drop the memoised options and config (env changed under us). Tests and dev only. */
   resetConfig(): void
 }
@@ -105,6 +107,7 @@ export function createAuth(input: CreateAuthOptions | (() => CreateAuthOptions))
     requireSession: event => requireSession(runtime, event),
     getSession: event => getSession(runtime, event),
     readSession: event => readSession(runtime, event),
+    readSessionByToken: raw => readSessionByToken(runtime, raw),
     resetConfig: () => {
       cached = null
       if (typeof input === 'function') options = null

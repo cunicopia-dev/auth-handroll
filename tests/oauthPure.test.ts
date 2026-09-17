@@ -304,12 +304,24 @@ describe('login return_to', () => {
     assert.equal(safeReturnTo('/oauth/authorize'), '/oauth/authorize')
   })
 
-  test('drops anything that is not an authorize path', () => {
+  test('keeps any same-origin path, so a login can return to the app', () => {
+    assert.equal(safeReturnTo('/settings'), '/settings')
+    assert.equal(safeReturnTo('/tasks?view=agenda'), '/tasks?view=agenda')
+    assert.equal(safeReturnTo('/'), '/')
+  })
+
+  test('drops anything that could leave the origin or loop', () => {
     assert.equal(safeReturnTo('https://evil.example/'), null)
     assert.equal(safeReturnTo('//evil.example/'), null)
-    assert.equal(safeReturnTo('/oauth/authorizeevil'), null)
-    assert.equal(safeReturnTo('/settings'), null)
+    assert.equal(safeReturnTo('/\\\\evil.example/'), null)
+    assert.equal(safeReturnTo('/evil.example:443/x'), null)
     assert.equal(safeReturnTo(undefined), null)
+    assert.equal(safeReturnTo(''), null)
+    assert.equal(safeReturnTo('settings'), null)
     assert.equal(safeReturnTo('/oauth/authorize\r\nLocation: x'), null)
+    assert.equal(safeReturnTo('/oauth/login'), null)
+    assert.equal(safeReturnTo('/oauth/login/google?x=1'), null)
+    assert.equal(safeReturnTo('/oauth/logout'), null)
+    assert.equal(safeReturnTo('/' + 'a'.repeat(3000)), null)
   })
 })
