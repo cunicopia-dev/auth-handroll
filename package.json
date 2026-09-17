@@ -1,5 +1,5 @@
 {
-  "name": "handroll",
+  "name": "auth-handroll",
   "version": "0.3.0",
   "private": true,
   "type": "module",

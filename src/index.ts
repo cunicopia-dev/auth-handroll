@@ -4,13 +4,13 @@
  *
  * Three seams and nothing else crosses the boundary:
  *
- *   Store    every row the auth system reads or writes. `handroll/postgres`
+ *   Store    every row the auth system reads or writes. `auth-handroll/postgres`
  *            ships one implementation; nothing in the core imports a driver.
  *   config   one plain object, injected once through `createAuth()`.
  *   gates    `requireBearer(event, { scopes })` and `requireSession(event)`.
  *
- * The page renderers live in `handroll/ui`, the h3 handlers in `handroll/h3`,
- * and the end-to-end acceptance test in `handroll/conformance`.
+ * The page renderers live in `auth-handroll/ui`, the h3 handlers in `auth-handroll/h3`,
+ * and the end-to-end acceptance test in `auth-handroll/conformance`.
  */
 
 export { createAuth } from './core.js'

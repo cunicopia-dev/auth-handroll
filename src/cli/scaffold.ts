@@ -40,9 +40,9 @@ const AUTH_MODULE = `/**
  * The factory form of createAuth() keeps useRuntimeConfig() out of bundle-init
  * time: it runs on the first request that touches an auth route.
  */
-import { createAuth } from 'handroll'
-import { createPostgresStore } from 'handroll/postgres'
-import { createUi } from 'handroll/ui'
+import { createAuth } from 'auth-handroll'
+import { createPostgresStore } from 'auth-handroll/postgres'
+import { createUi } from 'auth-handroll/ui'
 
 const store = createPostgresStore({ urlEnv: 'DATABASE_URL' })
 

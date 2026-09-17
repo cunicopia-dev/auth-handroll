@@ -1,6 +1,6 @@
 /**
  * The store seam. Every row the auth system reads or writes goes through this
- * interface. `handroll/postgres` ships one implementation; anything else that
+ * interface. `auth-handroll/postgres` ships one implementation; anything else that
  * satisfies the interface works, and nothing in the core imports a driver.
  */
 
