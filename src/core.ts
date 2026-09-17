@@ -31,7 +31,7 @@ import { defaultUi } from './ui/index.js'
 import type { Ui } from './ui/index.js'
 
 export interface CreateAuthOptions extends AuthConfigOptions {
-  /** Where every row lives. `handroll/postgres` ships one. */
+  /** Where every row lives. `auth-handroll/postgres` ships one. */
   store: Store
   /** Page renderer from `createUi()`. Omit for the stock theme. */
   ui?: Ui

@@ -89,7 +89,7 @@ describe('scaffold', () => {
     scaffold({ dir })
     const body = readFileSync(join(dir, 'server/auth.ts'), 'utf8')
 
-    assert.match(body, /import \{ createAuth \} from 'handroll'/)
+    assert.match(body, /import \{ createAuth \} from 'auth-handroll'/)
     assert.match(body, /createPostgresStore/)
     assert.match(body, /createUi/)
     for (const gate of ['requireBearer', 'requireSession', 'getSession', 'readSession']) {

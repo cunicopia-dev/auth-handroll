@@ -1,4 +1,4 @@
-# handroll
+# auth-handroll
 
 A hand-rolled OAuth 2.1 authorization server, OpenID Provider and identity
 layer for a single-user app. Password + TOTP, or Continue with Google. PKCE,
@@ -120,8 +120,8 @@ instead when you have one, and gate it with `requireBearer`.
 process:
 
 ```ts
-import { createServer } from 'handroll/server'
-import { createPostgresStore } from 'handroll/postgres'
+import { createServer } from 'auth-handroll/server'
+import { createPostgresStore } from 'auth-handroll/postgres'
 
 const server = createServer({ store, issuer, resource, sessionSecret, trustProxy: true })
 await server.listen({ port: 8788 })
@@ -130,7 +130,7 @@ await server.listen({ port: 8788 })
 ## Embedded, from `nuxt init` to a connector
 
 ```bash
-npm i handroll postgres h3
+npm i auth-handroll postgres h3
 npx handroll scaffold
 ```
 
@@ -195,10 +195,10 @@ Everything crosses the boundary through exactly three things.
 
 **Store.** One interface, in `handroll`. Every row the auth system reads or
 writes goes through it, and nothing in the core imports a database driver.
-`handroll/postgres` ships a postgres.js implementation and the migration:
+`auth-handroll/postgres` ships a postgres.js implementation and the migration:
 
 ```ts
-import { createPostgresStore, migrationSql } from 'handroll/postgres'
+import { createPostgresStore, migrationSql } from 'auth-handroll/postgres'
 
 const store = createPostgresStore({ urlEnv: 'DATABASE_URL', schema: 'auth' })
 await store.migrate()          // idempotent; safe to re-run
@@ -213,7 +213,7 @@ conditional update, `revokeToken` returns false when it was already revoked).
 `process.env` read anywhere in the package, no module-level singleton:
 
 ```ts
-import { createAuth } from 'handroll'
+import { createAuth } from 'auth-handroll'
 
 export const auth = createAuth(() => ({
   store,
@@ -442,7 +442,7 @@ framework, no network fonts, and two lines of progressive JavaScript. They have
 to work in whatever embedded webview a connector opens.
 
 ```ts
-import { createUi } from 'handroll/ui'
+import { createUi } from 'auth-handroll/ui'
 
 const ui = createUi({
   brand: 'C4',                       // goes in the square mark
@@ -503,7 +503,7 @@ client authentication can be wrong. It signs in several times, and a TOTP step
 is single use, so it waits for the clock: budget two or three minutes.
 
 ```ts
-import { runConformance } from 'handroll/conformance'
+import { runConformance } from 'auth-handroll/conformance'
 const { checks, passed } = await runConformance({ issuer, resource, createUser: true })
 ```
 
