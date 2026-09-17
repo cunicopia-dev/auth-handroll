@@ -370,6 +370,19 @@ export async function handleRevoke(
   const token = await store.getTokenByHash(hashToken(presented))
   if (!token) return { ok: true }
 
+  // RFC 7009 §2.1: a client may only revoke its own tokens. Answer 200 either
+  // way (no oracle), but do nothing and record who tried.
+  if (claimed && token.clientId !== claimed) {
+    await store.logEvent({
+      kind: 'revoke_denied',
+      userId: token.userId,
+      clientId: claimed,
+      ip,
+      detail: { owner: token.clientId, kind: token.kind, tokenId: token.id },
+    })
+    return { ok: true }
+  }
+
   if (!claimed) {
     // No client id anywhere in the request. A confidential client still has to
     // prove itself, so take the owner from the token and demand it.
@@ -392,7 +405,7 @@ export async function handleRevoke(
       userId: token.userId,
       clientId: token.clientId,
       ip,
-      detail: { kind: 'refresh', familyId: token.familyId, revokedTokens: n },
+      detail: { kind: 'refresh', familyId: token.familyId, revokedTokens: n, by: claimed ?? token.clientId },
     })
     return { ok: true }
   }
@@ -403,7 +416,7 @@ export async function handleRevoke(
     userId: token.userId,
     clientId: token.clientId,
     ip,
-    detail: { kind: 'access', tokenId: token.id },
+    detail: { kind: 'access', tokenId: token.id, by: claimed ?? token.clientId },
   })
   return { ok: true }
 }

@@ -531,6 +531,23 @@ export function endSessionHandler(rt: AuthRuntime): EventHandler {
       client = await resolveClient(rt, String(params.client_id))
     }
 
+    // A bare GET (no hint that verified) from anywhere could be a cross-site
+    // navigation; SameSite=Lax sends the cookie on those. Ask first. A POST
+    // only carries the cookie from our own confirm page, and a verified hint
+    // proves the RP holds a token for this user.
+    const verifiedHint = Boolean(hint) && !hintRejected
+    if (m === 'GET' && !verifiedHint) {
+      noStore(event)
+      return html(event, rt.ui.confirmSignOutPage({
+        clientName: client?.ok ? client.client.name : undefined,
+        fields: {
+          client_id: String(params.client_id ?? ''),
+          post_logout_redirect_uri: wanted,
+          state,
+        },
+      }))
+    }
+
     // ── end the session ─────────────────────────────────────────────────
     const userId = await destroySession(rt, event)
     if (userId) {
