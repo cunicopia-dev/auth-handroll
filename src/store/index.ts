@@ -216,6 +216,13 @@ export interface Store {
   /** Events of one kind from one IP since a cutoff. The cheap rate limiter. */
   countRecentEvents(kind: string, ip: string | null, since: Date): Promise<number>
 
+  /**
+   * Optional: the cheapest possible round trip, for a health check. Resolves
+   * when the backing store answered, throws when it did not. A store that
+   * does not implement it is assumed reachable.
+   */
+  ping?(): Promise<void>
+
   /** Optional: close pooled connections. Long-lived servers never call it. */
   close?(): Promise<void>
 }

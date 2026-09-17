@@ -1,9 +1,9 @@
 {
   "name": "handroll",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
-  "description": "A hand-rolled OAuth 2.1 authorization server, OpenID Provider and identity layer for a single-user Nuxt/Nitro app.",
+  "description": "A hand-rolled OAuth 2.1 authorization server and OpenID Provider for a single-user app: standalone, or embedded in Nuxt/Nitro.",
   "license": "UNLICENSED",
   "engines": {
     "node": ">=22"
@@ -20,6 +20,10 @@
     "./h3": {
       "types": "./dist/h3/index.d.ts",
       "import": "./dist/h3/index.js"
+    },
+    "./server": {
+      "types": "./dist/server.d.ts",
+      "import": "./dist/server.js"
     },
     "./ui": {
       "types": "./dist/ui/index.d.ts",

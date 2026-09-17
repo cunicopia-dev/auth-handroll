@@ -39,6 +39,23 @@ export function handledPreflight(event: H3Event): boolean {
 }
 
 /**
+ * Whether X-Forwarded-* on this request may be believed.
+ *
+ * A forwarded header is a claim by whoever last touched the request. Behind a
+ * reverse proxy that sets them, the claim is the truth; on a socket anyone can
+ * open, it is a free-form string that decides whether the session cookie gets
+ * its Secure flag and which IP the rate limiter counts against.
+ *
+ * Default is true, because a host app that mounts these handlers inside Nuxt
+ * or Nitro has already made that decision at its own ingress. The standalone
+ * server (`handroll serve`) sets it explicitly from HANDROLL_TRUST_PROXY, and
+ * defaults it to false — it is the thing listening on the socket.
+ */
+export function trustsProxy(event: H3Event): boolean {
+  return event.context?.trustProxy !== false
+}
+
+/**
  * True when the request reached us over TLS (directly or via a proxy).
  * Decides the Secure flag on the session cookie, so getting it wrong either
  * leaks the cookie over http or stops it being sent at all.
@@ -48,8 +65,11 @@ export function handledPreflight(event: H3Event): boolean {
  * host speaks.
  */
 export function isHttps(event: H3Event, issuer: string): boolean {
-  const proto = (getRequestHeader(event, 'x-forwarded-proto') || '').split(',')[0].trim().toLowerCase()
-  if (proto) return proto === 'https'
+  const trusted = trustsProxy(event)
+  if (trusted) {
+    const proto = (getRequestHeader(event, 'x-forwarded-proto') || '').split(',')[0].trim().toLowerCase()
+    if (proto) return proto === 'https'
+  }
   if (event.context.publicRequest === true) {
     try {
       return new URL(String(issuer || '')).protocol === 'https:'
@@ -58,15 +78,17 @@ export function isHttps(event: H3Event, issuer: string): boolean {
       return true
     }
   }
-  return getRequestProtocol(event) === 'https'
+  return getRequestProtocol(event, { xForwardedProto: trusted }) === 'https'
 }
 
 /** First X-Forwarded-For entry, else the socket address. */
 export function clientIp(event: H3Event): string | null {
-  const xff = getRequestHeader(event, 'x-forwarded-for')
-  if (xff) {
-    const first = xff.split(',')[0].trim()
-    if (first) return first
+  if (trustsProxy(event)) {
+    const xff = getRequestHeader(event, 'x-forwarded-for')
+    if (xff) {
+      const first = xff.split(',')[0].trim()
+      if (first) return first
+    }
   }
   return event.node?.req?.socket?.remoteAddress ?? null
 }

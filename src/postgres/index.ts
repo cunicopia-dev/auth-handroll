@@ -233,6 +233,11 @@ export class PostgresStore implements Store {
     }
   }
 
+  /** One round trip to the database and back. What /healthz asks. */
+  async ping(): Promise<void> {
+    await this.db()`SELECT 1`
+  }
+
   /** Apply the migration. Idempotent; safe against a schema that already exists. */
   async migrate(): Promise<void> {
     await this.db().unsafe(migrationSql(this.schema))

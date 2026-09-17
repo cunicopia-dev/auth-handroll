@@ -1,0 +1,59 @@
+# handroll + Postgres. Copy .env.example to .env, fill in three values, up.
+#
+#   docker compose up -d
+#   docker compose exec handroll handroll user create kc
+#
+# Nothing here listens on a public interface. handroll speaks http on 8788 and
+# expects something in front of it to terminate TLS — see README.md. Postgres
+# is not published at all; it is reachable only from the compose network.
+
+services:
+  db:
+    image: postgres:18
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: handroll
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: handroll
+    volumes:
+      - db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U handroll -d handroll"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  handroll:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: handroll:latest
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      HANDROLL_ISSUER: ${HANDROLL_ISSUER:?set HANDROLL_ISSUER in .env}
+      HANDROLL_RESOURCE: ${HANDROLL_RESOURCE:-}
+      HANDROLL_SESSION_SECRET: ${HANDROLL_SESSION_SECRET:?set HANDROLL_SESSION_SECRET in .env}
+      HANDROLL_DATABASE_URL: postgres://handroll:${POSTGRES_PASSWORD}@db:5432/handroll
+      HANDROLL_DB_SCHEMA: ${HANDROLL_DB_SCHEMA:-auth}
+      HANDROLL_REDIRECT_ORIGINS: ${HANDROLL_REDIRECT_ORIGINS:-}
+      HANDROLL_SCOPES: ${HANDROLL_SCOPES:-}
+      HANDROLL_SESSION_DAYS: ${HANDROLL_SESSION_DAYS:-7}
+      HANDROLL_TRUST_PROXY: ${HANDROLL_TRUST_PROXY:-1}
+      HANDROLL_BRAND: ${HANDROLL_BRAND:-}
+      HANDROLL_PRODUCT: ${HANDROLL_PRODUCT:-}
+      HANDROLL_TAGLINE: ${HANDROLL_TAGLINE:-}
+      HANDROLL_PRIVACY_URL: ${HANDROLL_PRIVACY_URL:-}
+      HANDROLL_TERMS_URL: ${HANDROLL_TERMS_URL:-}
+      HANDROLL_ACCENT: ${HANDROLL_ACCENT:-}
+      HANDROLL_GOOGLE_CLIENT_ID: ${HANDROLL_GOOGLE_CLIENT_ID:-}
+      HANDROLL_GOOGLE_CLIENT_SECRET: ${HANDROLL_GOOGLE_CLIENT_SECRET:-}
+      HANDROLL_GOOGLE_ALLOWED_EMAILS: ${HANDROLL_GOOGLE_ALLOWED_EMAILS:-}
+    ports:
+      # Loopback only. Your TLS terminator proxies to this.
+      - "127.0.0.1:8788:8788"
+
+volumes:
+  db:

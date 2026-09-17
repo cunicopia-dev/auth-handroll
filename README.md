@@ -11,10 +11,123 @@ It was lifted out of a working Nuxt app that ChatGPT and Claude both connect
 to, so the parts that are easy to get wrong are the parts that are already
 right.
 
+Run it as a container in front of your own Postgres, or embed it in a
+Nuxt/Nitro app. Same endpoints either way.
+
 Node 22+. TypeScript. Peer deps: `h3`, and `postgres` if you use the shipped
 store.
 
-## Five minutes, from `nuxt init` to a connector
+## Two ways to run it
+
+**Run it standalone** — one process, one container, Postgres behind it.
+`handroll serve` mounts every route at its canonical path, and that is the
+whole deployment.
+
+**Embed it in a Nuxt/Nitro app** — `handroll scaffold` writes one-line route
+files into your repo and the logic stays in the package. Use this when the
+thing being protected is the same app that does the protecting.
+
+Both serve the same endpoints, issue the same tokens, and read the same
+database. The RP recipe below and the MCP-resource note apply to both.
+
+## Standalone, in five minutes
+
+```bash
+git clone … handroll && cd handroll/deploy
+cp .env.example .env            # set HANDROLL_ISSUER, the secret, the db password
+docker compose up -d
+docker compose exec handroll handroll user create kc     # prints a QR, once
+```
+
+Put any TLS terminator in front of it — two lines of Caddyfile, or
+`tailscale serve --bg 8788` — keep `HANDROLL_TRUST_PROXY=1`, and point
+ChatGPT, Claude or an OIDC library at the issuer. The whole path, including
+what breaks without the proxy header, is in [deploy/README.md](deploy/README.md).
+
+Without Docker it is the same thing with the environment set by hand:
+
+```bash
+npm i && npm run build
+export HANDROLL_ISSUER=https://auth.example.com
+export HANDROLL_SESSION_SECRET=$(openssl rand -hex 32)
+export HANDROLL_DATABASE_URL=postgres://user:pass@127.0.0.1:5432/app
+npx handroll serve --check      # config + database, no listener
+npx handroll serve
+```
+
+`serve` validates every variable before it opens the socket, applies the
+schema migration, makes the id_token signing key if there is not one, prints
+its route table, and drains on SIGTERM.
+
+There is no signup route. Accounts come from `handroll user create <name>`
+against the same database, or from a Google address listed in
+`HANDROLL_GOOGLE_ALLOWED_EMAILS`.
+
+### Environment
+
+| env | required | what it is |
+| --- | --- | --- |
+| `HANDROLL_ISSUER` | yes | public origin of this server, no trailing slash. https, except on loopback |
+| `HANDROLL_SESSION_SECRET` | yes | 32+ random bytes; keys cookies, CSRF and the TOTP secret at rest |
+| `HANDROLL_DATABASE_URL` | yes | `postgres://…` (`HANDROLL_DB_URL` and `DATABASE_URL` also accepted) |
+| `HANDROLL_RESOURCE` | no | canonical resource URL tokens are bound to, e.g. `https://…/mcp`. See below |
+| `HANDROLL_DB_SCHEMA` | no | schema holding the tables (default `auth`) |
+| `HANDROLL_REDIRECT_ORIGINS` | no | comma list; defaults to chatgpt.com, claude.ai and loopback |
+| `HANDROLL_SCOPES` | no | `name:description,name:description`, or JSON. Defaults to read/write |
+| `HANDROLL_SESSION_DAYS` | no | browser session lifetime in days (default 7) |
+| `HANDROLL_TRUST_PROXY` | no | `1` to believe X-Forwarded-Proto/-Host/-For. Required behind a TLS terminator |
+| `HANDROLL_HOST` | no | bind address (default `0.0.0.0`) |
+| `HANDROLL_PORT` | no | port (default `8788`) |
+| `HANDROLL_SKIP_MIGRATE` | no | `1` to apply `migrations/auth.sql` yourself |
+| `HANDROLL_BRAND` / `_PRODUCT` / `_TAGLINE` / `_ACCENT` | no | what the pages say and how they look |
+| `HANDROLL_PRIVACY_URL` / `_TERMS_URL` | no | linked on the pages and published in the metadata |
+| `HANDROLL_TOTP_ISSUER` | no | what the authenticator app shows (default: `HANDROLL_PRODUCT`) |
+| `HANDROLL_GOOGLE_CLIENT_ID` / `_CLIENT_SECRET` / `_ALLOWED_EMAILS` | no | all three, or the Google routes are 404 |
+
+`handroll serve --help` prints the same table with the reasoning attached.
+
+The same variables serve the admin commands, so one env file covers both:
+`handroll user create kc` reads `HANDROLL_DATABASE_URL`,
+`HANDROLL_DB_SCHEMA` and `HANDROLL_SESSION_SECRET` from the environment
+`serve` was given.
+
+### What the standalone server mounts
+
+```
+GET  /healthz                                    200 when the store answered, 503 otherwise
+GET  /                                           302 to the login page
+ALL  /.well-known/oauth-authorization-server      RFC 8414
+ALL  /.well-known/openid-configuration            OIDC Discovery
+ALL  /.well-known/oauth-protected-resource        RFC 9728
+ALL  /.well-known/…/<resource path>               each document again, path-suffixed
+GET  /oauth/authorize          POST /oauth/consent
+ALL  /oauth/token              ALL  /oauth/register        ALL /oauth/revoke
+GET  /oauth/login              POST /oauth/login           POST /oauth/logout
+GET  /oauth/whoami             ALL  /oauth/jwks.json
+ALL  /oauth/userinfo           ALL  /oauth/end_session
+GET  /oauth/login/google       GET  /oauth/login/google/callback
+ALL  <resource path>                             the built-in resource stub
+```
+
+The three path-suffixed documents and the last line appear only when
+`HANDROLL_RESOURCE` names a path on the issuer's origin. That last route is a
+stub: it answers the RFC 9728 401 challenge, a 403 for a token missing the
+scopes, and otherwise the token's own claims. It exists so you can prove the
+whole chain before your application exists. Put your application on that path
+instead when you have one, and gate it with `requireBearer`.
+
+`createServer()` is exported too, if you want the h3 app inside your own
+process:
+
+```ts
+import { createServer } from 'handroll/server'
+import { createPostgresStore } from 'handroll/postgres'
+
+const server = createServer({ store, issuer, resource, sessionSecret, trustProxy: true })
+await server.listen({ port: 8788 })
+```
+
+## Embedded, from `nuxt init` to a connector
 
 ```bash
 npm i handroll postgres h3
@@ -59,8 +172,14 @@ Environment:
 | `DATABASE_URL` | yes | where the `auth` schema lives |
 | `NUXT_AUTH_GOOGLE_CLIENT_ID` / `_SECRET` / `_ALLOWED_EMAILS` | no | all three, or the Google routes are 404 |
 
+The embedded form trusts `X-Forwarded-Proto` and `X-Forwarded-For`, because a
+Nuxt app has already made that decision at its own ingress. The standalone
+server does not, unless `HANDROLL_TRUST_PROXY=1`.
+
+## Connecting a client
+
 Connecting from ChatGPT or Claude: give them `https://your-host/mcp` (or
-whatever `NUXT_AUTH_RESOURCE` is). They fetch the protected-resource document,
+whatever the resource is). They fetch the protected-resource document,
 follow it to the authorization-server document, register themselves, open your
 login page, and come back with a code. You approve once on the consent screen.
 Nothing else to configure — there is no client id to paste, because dynamic
@@ -359,6 +478,10 @@ or, with database access, let it make and delete its own throwaway account:
 npx handroll-conform --issuer http://127.0.0.1:3009 --create-user
 ```
 
+Run it against a standalone deployment and it is the deployment's acceptance
+test too: 230 checks end to end, including the 401 challenge on the built-in
+resource.
+
 The OAuth section is 94 checks: discovery in all four well-known spellings,
 CORS preflight, dynamic registration and an off-allowlist refusal, login with
 a TOTP code, an unknown scope, a forged redirect_uri, consent, code exchange,
@@ -397,6 +520,8 @@ handroll user delete <username>          remove the account and its login histor
 handroll keys list                       the id_token signing keys and their state
 handroll keys rotate                     new signing key; the old one verifies for 24h
 handroll migrate                         apply the schema (idempotent)
+handroll serve                           run the standalone server (config from the environment)
+handroll serve --check                   validate the config and the database, then exit 0/1
 handroll scaffold                        write the route files and wiring
 ```
 
@@ -405,7 +530,8 @@ enrolment prints a scannable QR when `qrencode` is installed.
 
 ## Shape of the thing
 
-- One user. No signup route — the CLI is the only way an account exists.
+- One user. No signup route — the CLI is the only way an account exists, in
+  both the embedded and the standalone form.
 - Login is one POST: username + password + TOTP. There is no "password
   accepted, now show me the 2FA box" state to attack, and a wrong password and
   a wrong code are indistinguishable from outside. Five failures per username
