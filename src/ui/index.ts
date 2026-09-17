@@ -145,7 +145,17 @@ export interface SignedOutPageOptions {
   signInHref?: string
 }
 
+export interface ConfirmSignOutPageOptions {
+  clientName?: string
+  /** Echoed as hidden fields into the confirming POST. Values are escaped. */
+  fields: Record<string, string>
+  /** Where the form posts. Default /oauth/end_session. */
+  action?: string
+}
+
 export interface Ui {
+  /** RP-initiated logout that arrived as a plain GET with no verified id_token_hint: ask first. */
+  confirmSignOutPage(opts: ConfirmSignOutPageOptions): string
   loginPage(opts: LoginPageOptions): string
   consentPage(opts: ConsentPageOptions): string
   errorPage(title: string, message: string, detail?: string): string
@@ -616,7 +626,29 @@ export function createUi(theme: UiTheme): Ui {
     <div class="row"><a class="act primary" href="${escapeHtml(href)}">Sign in again</a></div>`)
   }
 
-  return { loginPage, consentPage, errorPage, signedOutPage, theme: t }
+  function confirmSignOutPage(opts: ConfirmSignOutPageOptions): string {
+    const action = opts.action ?? '/oauth/end_session'
+    const who = opts.clientName ? `<b>${escapeHtml(opts.clientName)}</b>` : 'An app'
+    const hidden = Object.entries(opts.fields)
+      .filter(([, v]) => v)
+      .map(([k, v]) => `<input type="hidden" name="${escapeHtml(k)}" value="${escapeHtml(v)}">`)
+      .join('')
+    return page(`Sign out? — ${t.brand}`, t.copy.signedOut, `
+    <div class="head">
+      <h1>Sign out?</h1>
+      <p class="sub">${who} is asking to end your ${escapeHtml(t.brand)} session.</p>
+    </div>
+    <p class="hint">This signs you out here. Anything already issued to a connected app keeps working until it expires or you revoke it.</p>
+    <form method="post" action="${escapeHtml(action)}">
+      ${hidden}
+      <div class="row">
+        <a class="act" href="/">Stay signed in</a>
+        <button class="act primary" type="submit">Sign out</button>
+      </div>
+    </form>`)
+  }
+
+  return { loginPage, consentPage, errorPage, signedOutPage, confirmSignOutPage, theme: t }
 }
 
 /** What you get if you never call createUi(). */

@@ -39,6 +39,10 @@ export interface AuthorizeParams {
   loginHint: string
   /** Only `query` is supported; anything else is a refusal, not a fallback. */
   responseMode: string
+  /** Not supported; present means the request is refused, as discovery advertises. */
+  request: string
+  requestUri: string
+  claims: string
 }
 
 export function readAuthorizeParams(src: Record<string, any>): AuthorizeParams {
@@ -57,6 +61,9 @@ export function readAuthorizeParams(src: Record<string, any>): AuthorizeParams {
     maxAge: s('max_age'),
     loginHint: s('login_hint'),
     responseMode: s('response_mode'),
+    request: s('request'),
+    requestUri: s('request_uri'),
+    claims: s('claims'),
   }
 }
 
@@ -149,6 +156,12 @@ export async function validateAuthorize(rt: AuthRuntime, params: AuthorizeParams
   if (params.responseMode && params.responseMode !== 'query') {
     return bounce('invalid_request', 'only response_mode=query is supported')
   }
+  // Discovery says request objects and the claims parameter are unsupported.
+  // Keep that promise: an RP that carries nonce/max_age/prompt only inside a
+  // request object must hear a refusal, not get a normal-looking flow.
+  if (params.request) return bounce('request_not_supported', 'the request parameter is not supported')
+  if (params.requestUri) return bounce('request_uri_not_supported', 'the request_uri parameter is not supported')
+  if (params.claims) return bounce('invalid_request', 'the claims parameter is not supported')
 
   const prompt = parsePrompt(params.prompt)
   if (!prompt.ok) return bounce('invalid_request', prompt.error)
