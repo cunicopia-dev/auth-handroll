@@ -87,6 +87,7 @@ export {
   noStore,
   readFormOrJson,
   safeReturnTo,
+  trustsProxy,
   userAgent,
 } from './http.js'
 
@@ -279,3 +280,6 @@ export type {
 
 export { createHandlers } from './h3/index.js'
 export type { AuthHandlers } from './h3/index.js'
+
+export { createServer, resourcePathOf, routeTable } from './server.js'
+export type { HandrollServer, RouteEntry, ServerOptions } from './server.js'

@@ -29,6 +29,7 @@ import type { AdminContext } from '../postgres/admin.js'
 import type { AuthRuntime } from '../runtime.js'
 import { defaultUi } from '../ui/index.js'
 import { scaffold } from './scaffold.js'
+import { serve } from './serve.js'
 
 export const USAGE = `handroll — hand-rolled OAuth 2.1 + identity for a single-user app
 
@@ -43,11 +44,14 @@ usage:
   handroll keys list                       the id_token signing keys and their state
   handroll keys rotate                     new signing key; the old one verifies for 24h
   handroll migrate                         apply the auth schema (idempotent)
+  handroll serve                           run the standalone server (config from the environment)
+  handroll serve --check                   validate the config and the database, then exit
   handroll scaffold                        write the route files, wiring and .env.example
 
 options:
   --password-stdin        read the password from stdin instead of the tty
-  --db-url <url>          connection string (else HANDROLL_DB_URL / C4_DB_URL / DATABASE_URL)
+  --check                 serve: validate configuration and connectivity without listening
+  --db-url <url>          connection string (else HANDROLL_DATABASE_URL / HANDROLL_DB_URL / C4_DB_URL / DATABASE_URL)
   --schema <name>         schema holding the tables (default: auth)
   --totp-issuer <name>    what the authenticator app shows (default: C4)
   --dir <path>            scaffold: project root (default: .)
@@ -56,9 +60,74 @@ options:
   --json                  machine-readable output where it makes sense
 
 environment:
-  HANDROLL_DB_URL / C4_DB_URL / DATABASE_URL       where the auth schema lives
+  HANDROLL_DATABASE_URL / HANDROLL_DB_URL / C4_DB_URL / DATABASE_URL
+        where the auth schema lives
+  HANDROLL_DB_SCHEMA                               schema holding the tables (default: auth)
   HANDROLL_SESSION_SECRET / NUXT_AUTH_SESSION_SECRET
         the same secret the server runs with; it keys the TOTP secret at rest
+
+  \`handroll serve\` reads the whole configuration from the environment.
+  \`handroll serve --help\` lists every variable.
+`
+
+/** The variables `handroll serve` reads, in the order the docs list them. */
+export const SERVE_ENV = `handroll serve — run the standalone OAuth 2.1 + OpenID Connect server
+
+usage:
+  handroll serve [--check]
+
+  --check     validate the configuration and the database, print one line, exit 0/1.
+              Nothing listens.
+
+required:
+  HANDROLL_ISSUER              public origin of this server, no trailing slash. https,
+                               except on loopback. Every URL in the discovery documents
+                               is built from it, so it must be what clients type.
+  HANDROLL_SESSION_SECRET      32+ random bytes: openssl rand -hex 32. Keys session
+                               cookies, CSRF tokens and the TOTP secret at rest.
+                               Changing it signs everyone out and breaks TOTP enrolments.
+  HANDROLL_DATABASE_URL        postgres://user:pass@host:5432/db
+                               (HANDROLL_DB_URL and DATABASE_URL are also accepted)
+
+optional:
+  HANDROLL_RESOURCE            canonical resource URL access tokens are bound to, e.g.
+                               https://auth.example.com/mcp. When set, the protected
+                               resource metadata is served, the path-suffixed spelling of
+                               each discovery document is served, and that path answers
+                               with the RFC 9728 challenge. Unset: tokens are bound to
+                               the issuer and no resource routes exist.
+  HANDROLL_DB_SCHEMA           schema holding the tables (default: auth)
+  HANDROLL_REDIRECT_ORIGINS    comma list of origins a redirect_uri may live on
+                               (default: chatgpt.com, claude.ai, localhost, 127.0.0.1)
+  HANDROLL_SCOPES              "name:description,name:description", or JSON. Default is
+                               handroll's own read/write pair. openid, email and profile
+                               are always available on top.
+  HANDROLL_SESSION_DAYS        browser session lifetime in days (default: 7)
+  HANDROLL_TRUST_PROXY         1 to believe X-Forwarded-Proto/-Host/-For. Required behind
+                               a TLS terminator; without it the session cookie loses its
+                               Secure flag and every client looks like the proxy.
+  HANDROLL_HOST                bind address (default: 0.0.0.0)
+  HANDROLL_PORT                port (default: 8788)
+  HANDROLL_SKIP_MIGRATE        1 to skip the schema migration at boot
+
+branding:
+  HANDROLL_BRAND               2-3 characters for the square mark (default: HR)
+  HANDROLL_PRODUCT             small line next to the mark (default: Account)
+  HANDROLL_TAGLINE             footer line on the sign-in page (default: the issuer host)
+  HANDROLL_PRIVACY_URL         privacy policy, linked and published in the metadata
+  HANDROLL_TERMS_URL           terms of service, linked and published in the metadata
+  HANDROLL_ACCENT              hex accent colour, e.g. #4ECDC4
+  HANDROLL_TOTP_ISSUER         what the authenticator app shows (default: HANDROLL_PRODUCT)
+
+continue with google (all three, or the routes stay 404):
+  HANDROLL_GOOGLE_CLIENT_ID
+  HANDROLL_GOOGLE_CLIENT_SECRET
+  HANDROLL_GOOGLE_ALLOWED_EMAILS   comma list; nobody else may sign in
+
+accounts:
+  There is no signup route. Make the account with
+    handroll user create <name>
+  against the same database, or sign in with an allowed Google address.
 `
 
 export interface ParsedArgs {
@@ -94,13 +163,24 @@ function die(message: string): never {
   throw new CliError(message)
 }
 
+/**
+ * HANDROLL_DATABASE_URL first, so one env file serves both `handroll serve`
+ * and `handroll user`: the standalone deployment names it that way, and a
+ * `docker compose exec handroll handroll user create kc` inherits it.
+ */
 export function dbUrl(args: ParsedArgs): string {
   const url = args.values['db-url']
+    || process.env.HANDROLL_DATABASE_URL
     || process.env.HANDROLL_DB_URL
     || process.env.C4_DB_URL
     || process.env.DATABASE_URL
-  if (!url) die('no database url (pass --db-url, or set HANDROLL_DB_URL / C4_DB_URL / DATABASE_URL)')
+  if (!url) die('no database url (pass --db-url, or set HANDROLL_DATABASE_URL / HANDROLL_DB_URL / C4_DB_URL / DATABASE_URL)')
   return url
+}
+
+/** The schema flag, falling back to the same variable `serve` reads. */
+export function schemaName(args: ParsedArgs): string | undefined {
+  return args.values.schema || process.env.HANDROLL_DB_SCHEMA || undefined
 }
 
 export function sessionSecret(): string {
@@ -161,7 +241,7 @@ function printEnrolment(user: string, base32: string, uri: string, log: (s: stri
 function openStore(args: ParsedArgs): PostgresStore {
   return createPostgresStore({
     url: dbUrl(args),
-    schema: args.values.schema,
+    schema: schemaName(args),
     options: { max: 2, idle_timeout: 5, connect_timeout: 10, onnotice: () => {} },
   })
 }
@@ -324,8 +404,16 @@ export async function run(opts: RunOptions = {}): Promise<number> {
   const args = parseArgs(argv)
   const command = args.positional[0]
 
-  if (!command || args.flags.has('--help') || args.flags.has('-h') || command === 'help') {
-    log(USAGE)
+  const wantsHelp = args.flags.has('--help') || args.flags.has('-h')
+
+  // `serve` has enough environment to document that it gets its own page.
+  if (command === 'serve' && wantsHelp) {
+    log(SERVE_ENV)
+    return 0
+  }
+
+  if (!command || wantsHelp || command === 'help') {
+    log(command === 'help' && args.positional[1] === 'serve' ? SERVE_ENV : USAGE)
     return command ? 0 : 1
   }
 
@@ -350,6 +438,9 @@ export async function run(opts: RunOptions = {}): Promise<number> {
         }
         return 0
       }
+
+      case 'serve':
+        return await serve({ log, check: args.flags.has('--check') })
 
       case 'scaffold': {
         const result = scaffold({
@@ -394,3 +485,16 @@ export async function run(opts: RunOptions = {}): Promise<number> {
 
 export { scaffold, scaffoldFiles } from './scaffold.js'
 export type { ScaffoldOptions, ScaffoldResult } from './scaffold.js'
+
+export {
+  DEFAULT_HOST,
+  DEFAULT_PORT,
+  DEFAULT_SESSION_DAYS,
+  ServeConfigError,
+  loadServeConfig,
+  parseScopes,
+  serve,
+  serverOptions,
+  storeFor,
+} from './serve.js'
+export type { ServeConfig, ServeOptions } from './serve.js'

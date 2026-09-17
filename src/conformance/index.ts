@@ -78,6 +78,11 @@ export async function runConformance(opts: ConformanceOptions): Promise<Conforma
   const BASE = opts.issuer.replace(/\/+$/, '')
   const RESOURCE = (opts.resource || `${BASE}/mcp`).replace(/\/+$/, '')
   const REDIRECT = 'http://127.0.0.1:9/cb'
+  // The path-suffixed spelling of each discovery document: the resource's own
+  // path, or '/mcp' when the resource is not under the issuer at all. Clients
+  // disagree about whether the path belongs in the well-known URL, so both
+  // spellings have to answer.
+  const resourceSuffix = RESOURCE.startsWith(`${BASE}/`) ? RESOURCE.slice(BASE.length) : '/mcp'
 
   let checks = 0
   function ok(label: string, condition: unknown, extra?: unknown): void {
@@ -212,10 +217,14 @@ export async function runConformance(opts: ConformanceOptions): Promise<Conforma
     ok('scopes_supported', Array.isArray(prmBody.scopes_supported) && prmBody.scopes_supported.length > 0, prmBody.scopes_supported)
     ok('bearer_methods_supported header', JSON.stringify(prmBody.bearer_methods_supported) === JSON.stringify(['header']))
     ok('resource_name present', typeof prmBody.resource_name === 'string' && prmBody.resource_name.length > 0, prmBody.resource_name)
-    ok('policy + tos URIs present', Boolean(prmBody.resource_policy_uri && prmBody.resource_tos_uri))
+    // Both optional in RFC 9728, and optional in handroll's config — but a
+    // document carrying one and not the other is an oversight, not a choice.
+    ok('policy + tos URIs agree with each other',
+      Boolean(prmBody.resource_policy_uri) === Boolean(prmBody.resource_tos_uri),
+      { policy: prmBody.resource_policy_uri, tos: prmBody.resource_tos_uri })
 
-    const prmMcp = await call('/.well-known/oauth-protected-resource/mcp')
-    ok('/mcp spelling is the same document', JSON.stringify(await prmMcp.json()) === JSON.stringify(prmBody))
+    const prmSuffixed = await call(`/.well-known/oauth-protected-resource${resourceSuffix}`)
+    ok(`${resourceSuffix} spelling is the same document`, JSON.stringify(await prmSuffixed.json()) === JSON.stringify(prmBody))
 
     const asm = await call('/.well-known/oauth-authorization-server')
     const asBody: any = await asm.json()
@@ -233,7 +242,7 @@ export async function runConformance(opts: ConformanceOptions): Promise<Conforma
     ok('iss parameter supported', asBody.authorization_response_iss_parameter_supported === true)
     ok('CIMD supported', asBody.client_id_metadata_document_supported === true)
 
-    const asmMcp = await call('/.well-known/oauth-authorization-server/mcp')
+    const asmMcp = await call(`/.well-known/oauth-authorization-server${resourceSuffix}`)
     ok('the path-suffixed AS document is the same', JSON.stringify(await asmMcp.json()) === JSON.stringify(asBody))
 
     const preflight = await call('/oauth/token', { method: 'OPTIONS' })
@@ -625,7 +634,7 @@ export async function runConformance(opts: ConformanceOptions): Promise<Conforma
     ok('iss echoed on the redirect', op.authorization_response_iss_parameter_supported === true)
     ok('CIMD still supported', op.client_id_metadata_document_supported === true)
 
-    const opMcp = await call('/.well-known/openid-configuration/mcp')
+    const opMcp = await call(`/.well-known/openid-configuration${resourceSuffix}`)
     ok('the path-suffixed OP document is the same', JSON.stringify(await opMcp.json()) === JSON.stringify(op))
 
     // The two discovery documents describe one server; a client that read the
