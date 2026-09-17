@@ -113,14 +113,21 @@ export async function readFormOrJson(event: H3Event): Promise<Record<string, str
  * protocol-relative, or pointing somewhere else in the app is dropped rather
  * than rejected — login still succeeds, it just lands on the dashboard.
  */
+/**
+ * A return_to is only ever a same-origin path: it must start with a single
+ * slash, carry no scheme, host, backslash or line break, and never point back
+ * at the login or logout routes (loops). Anything else reads as "no return_to"
+ * and the caller falls back to its default.
+ */
 export function safeReturnTo(raw: unknown): string | null {
   const value = String(raw ?? '')
-  if (!value.startsWith('/oauth/authorize')) return null
-  if (value.startsWith('//')) return null
-  if (/[\r\n]/.test(value)) return null
-  const next = value.slice('/oauth/authorize'.length)
-  // /oauth/authorize, /oauth/authorize?… — but not /oauth/authorizeevil
-  if (next && next[0] !== '?') return null
+  if (!value.startsWith('/')) return null
+  if (value.startsWith('//') || value.startsWith('/\\')) return null
+  if (/[\r\n\t\0]/.test(value)) return null
+  if (/^\/[^?#]*:/.test(value.split('?')[0])) return null // "/evil.com:443" style
+  if (value.length > 2048) return null
+  const path = value.split(/[?#]/)[0]
+  if (path === '/oauth/login' || path.startsWith('/oauth/login/') || path === '/oauth/logout') return null
   return value
 }
 
