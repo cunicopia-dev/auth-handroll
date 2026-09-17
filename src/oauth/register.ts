@@ -2,12 +2,19 @@
  * Dynamic client registration, RFC 7591.
  *
  * Open registration on a single-user server is only safe because a client id
- * buys nothing on its own: no secret is issued, every redirect target has to
- * sit on the allowlist, and the human still has to log in and approve the
- * consent screen before a token exists. The rate limit is there to stop the
- * table filling with junk, not to stop an attack.
+ * buys nothing on its own: every redirect target has to sit on the allowlist,
+ * and the human still has to log in and approve the consent screen before a
+ * token exists. The rate limit is there to stop the table filling with junk,
+ * not to stop an attack.
+ *
+ * A client may ask to be confidential. It then gets a secret in the 201 and
+ * nowhere else — the row keeps sha256 of it — and it has to present that
+ * secret at the token endpoint from then on. That buys it nothing extra here;
+ * it is for relying parties whose own frameworks expect one.
  */
 import type { AuthRuntime } from '../runtime.js'
+import { parsePostLogoutRedirectUris } from '../oidc/logout.js'
+import { CLIENT_AUTH_METHODS, hashClientSecret, isConfidentialMethod, mintClientSecret } from './clientauth.js'
 import { mintDcrClientId } from './clients.js'
 import { redirectUriAllowed } from './redirects.js'
 
@@ -52,9 +59,19 @@ export async function handleRegister(rt: AuthRuntime, body: any, ip: string | nu
     if (!redirectUris.includes(uri)) redirectUris.push(uri)
   }
 
-  const authMethod = body.token_endpoint_auth_method ?? 'none'
-  if (authMethod !== 'none') {
-    return { ok: false, status: 400, error: 'invalid_client_metadata', description: 'only token_endpoint_auth_method "none" is supported' }
+  const authMethod = String(body.token_endpoint_auth_method ?? 'none')
+  if (!CLIENT_AUTH_METHODS.includes(authMethod)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'invalid_client_metadata',
+      description: `unsupported token_endpoint_auth_method: ${authMethod} (supported: ${CLIENT_AUTH_METHODS.join(', ')})`,
+    }
+  }
+
+  const postLogout = parsePostLogoutRedirectUris(body.post_logout_redirect_uris, cfg.redirectOrigins)
+  if (!postLogout.ok) {
+    return { ok: false, status: 400, error: 'invalid_redirect_uri', description: postLogout.error }
   }
 
   const grantTypes: string[] = Array.isArray(body.grant_types) && body.grant_types.length
@@ -78,13 +95,17 @@ export async function handleRegister(rt: AuthRuntime, body: any, ip: string | nu
 
   const clientId = mintDcrClientId()
   const issuedAt = Math.floor(Date.now() / 1000)
+  // The only moment this string exists outside the client. The row gets sha256.
+  const clientSecret = isConfidentialMethod(authMethod) ? mintClientSecret() : null
 
   await store.upsertClient({
     clientId,
     kind: 'dcr',
     name: clientName,
     redirectUris,
-    tokenEndpointAuthMethod: 'none',
+    tokenEndpointAuthMethod: authMethod,
+    clientSecretHash: clientSecret ? hashClientSecret(clientSecret) : null,
+    postLogoutRedirectUris: postLogout.uris,
     metadata: {
       client_name: clientName,
       grant_types: grantTypes,
@@ -94,18 +115,28 @@ export async function handleRegister(rt: AuthRuntime, body: any, ip: string | nu
     },
     fetchedAt: null,
   })
-  await store.logEvent({ kind: 'client_registered', clientId, ip, detail: { clientName, redirectUris } })
+  await store.logEvent({
+    kind: 'client_registered',
+    clientId,
+    ip,
+    detail: { clientName, redirectUris, authMethod, postLogoutRedirectUris: postLogout.uris.length },
+  })
 
-  return {
-    ok: true,
-    body: {
-      client_id: clientId,
-      client_id_issued_at: issuedAt,
-      redirect_uris: redirectUris,
-      token_endpoint_auth_method: 'none',
-      grant_types: grantTypes,
-      response_types: responseTypes,
-      client_name: clientName,
-    },
+  const out: Record<string, any> = {
+    client_id: clientId,
+    client_id_issued_at: issuedAt,
+    redirect_uris: redirectUris,
+    token_endpoint_auth_method: authMethod,
+    grant_types: grantTypes,
+    response_types: responseTypes,
+    client_name: clientName,
   }
+  if (postLogout.uris.length) out.post_logout_redirect_uris = postLogout.uris
+  if (clientSecret) {
+    out.client_secret = clientSecret
+    // RFC 7591 §3.2.1: 0 means it does not expire. We have no rotation story
+    // for client secrets, and saying "3600" when nothing enforces it is worse.
+    out.client_secret_expires_at = 0
+  }
+  return { ok: true, body: out }
 }

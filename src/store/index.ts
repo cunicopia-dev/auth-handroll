@@ -10,6 +10,10 @@ export interface AuthUser {
   passwordHash: string
   disabled: boolean
   createdAt: Date
+  /** OIDC `email` claim when no federated identity supplies one. Never verified. */
+  email: string | null
+  /** OIDC `name` claim. */
+  name: string | null
 }
 
 export interface TotpRecord {
@@ -48,6 +52,10 @@ export interface ClientRecord {
   name: string | null
   redirectUris: string[]
   tokenEndpointAuthMethod: string
+  /** sha256 of the issued client secret, or null for a public client. */
+  clientSecretHash: string | null
+  /** RP-initiated logout targets. Same allowlist rules as redirectUris. */
+  postLogoutRedirectUris: string[]
   metadata: Record<string, any>
   fetchedAt: Date | null
   createdAt: Date
@@ -63,6 +71,12 @@ export interface CodeRecord {
   codeChallenge: string
   codeChallengeMethod: string
   resource: string | null
+  /** OIDC `nonce` from the authorization request, replayed into the id_token. */
+  nonce: string | null
+  /** When the browser session behind this code was established. The `auth_time` claim. */
+  authTime: Date | null
+  /** Id of that session. The `sid` claim. */
+  sid: string | null
   expiresAt: Date
   usedAt: Date | null
   createdAt: Date
@@ -77,6 +91,10 @@ export interface TokenRecord {
   resource: string | null
   familyId: string
   parentId: string | null
+  /** Carried down from the code so a refresh can re-state `auth_time`. */
+  authTime: Date | null
+  /** Carried down from the code so a refresh can re-state `sid`. */
+  sid: string | null
   expiresAt: Date
   revokedAt: Date | null
   createdAt: Date
@@ -92,7 +110,23 @@ export interface NewToken {
   resource: string | null
   familyId: string
   parentId: string | null
+  authTime: Date | null
+  sid: string | null
   expiresAt: Date
+}
+
+/**
+ * A key that signs id_tokens. `privateEnc` is the PKCS8 PEM sealed with the
+ * session secret; nothing outside the signing module ever opens it.
+ */
+export interface SigningKeyRecord {
+  kid: string
+  alg: string
+  publicJwk: Record<string, any>
+  privateEnc: string
+  createdAt: Date
+  retiredAt: Date | null
+  isCurrent: boolean
 }
 
 export interface AuthEvent {
@@ -117,6 +151,8 @@ export interface Store {
 
   // federated identity ("Continue with Google")
   getFederatedIdentity(provider: string, subject: string): Promise<FederatedIdentity | null>
+  /** Every provider account linked to one user. The id_token's email claim reads this first. */
+  listFederatedIdentities(userId: string): Promise<FederatedIdentity[]>
   /** Link on first sight, refresh email + last_login_at after that. */
   upsertFederatedIdentity(row: {
     provider: string
@@ -140,6 +176,9 @@ export interface Store {
     name: string | null
     redirectUris: string[]
     tokenEndpointAuthMethod: string
+    /** sha256 of the secret, or null for a public client. */
+    clientSecretHash?: string | null
+    postLogoutRedirectUris?: string[]
     metadata: Record<string, any>
     fetchedAt: Date | null
   }): Promise<ClientRecord>
@@ -162,6 +201,15 @@ export interface Store {
   revokeToken(id: string): Promise<boolean>
   revokeFamily(familyId: string): Promise<number>
   touchToken(id: string): Promise<void>
+
+  // signing keys (OIDC)
+  /** Every key, newest first. Retired ones included — the JWKS publishes them for a day. */
+  listSigningKeys(): Promise<SigningKeyRecord[]>
+  insertSigningKey(row: Omit<SigningKeyRecord, 'createdAt' | 'retiredAt'>): Promise<SigningKeyRecord>
+  /** Exactly one key is current: this one, and no other. */
+  markSigningKeyCurrent(kid: string): Promise<void>
+  /** Stop signing with it; it stays published until the JWKS window closes. */
+  retireSigningKey(kid: string): Promise<void>
 
   // audit
   logEvent(event: AuthEvent): Promise<void>

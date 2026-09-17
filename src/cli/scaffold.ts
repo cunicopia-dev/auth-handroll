@@ -57,6 +57,8 @@ const ui = createUi({
   scopeCopy: {
     'app:read': 'Read your data',
     'app:write': 'Create and update your data',
+    // openid / email / profile already read as plain English; override here if
+    // your app wants to say it differently.
   },
 })
 
@@ -134,6 +136,13 @@ function files(opts: ScaffoldOptions): Record<string, string> {
     [`${server}/routes/oauth/token.ts`]: route(2, 'token'),
     [`${server}/routes/oauth/whoami.get.ts`]: route(2, 'whoami'),
 
+    // OpenID Connect. jwks.json keeps its extension in the path, and userinfo
+    // and end_session answer both GET and POST, so neither carries a method
+    // suffix in the filename.
+    [`${server}/routes/oauth/jwks.json.get.ts`]: route(2, 'jwks'),
+    [`${server}/routes/oauth/userinfo.ts`]: route(2, 'userinfo'),
+    [`${server}/routes/oauth/end_session.ts`]: route(2, 'endSession'),
+
     // Both spellings of both documents: clients differ on whether they append
     // the resource path to the well-known prefix, and a 404 on the one a client
     // tries first reads as "no OAuth here".
@@ -141,6 +150,8 @@ function files(opts: ScaffoldOptions): Record<string, string> {
     [`${server}/routes/.well-known/oauth-authorization-server/mcp.ts`]: route(3, 'authorizationServerMetadata'),
     [`${server}/routes/.well-known/oauth-protected-resource.ts`]: route(2, 'protectedResourceMetadata'),
     [`${server}/routes/.well-known/oauth-protected-resource/mcp.ts`]: route(3, 'protectedResourceMetadata'),
+    [`${server}/routes/.well-known/openid-configuration.ts`]: route(2, 'openidConfiguration'),
+    [`${server}/routes/.well-known/openid-configuration/mcp.ts`]: route(3, 'openidConfiguration'),
 
     'migrations/auth.sql': readFileSync(join(HERE, '..', '..', 'migrations', 'auth.sql'), 'utf8'),
     '.env.example': ENV_EXAMPLE,

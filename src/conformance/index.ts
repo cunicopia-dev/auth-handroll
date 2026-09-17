@@ -6,6 +6,11 @@
  * code exchange, refresh rotation, reuse detection, revocation, PKCE failures,
  * the bearer rejection shape, and the 401 challenge on the protected resource.
  *
+ * Then, when the server advertises `openid`, it does the whole thing again as
+ * an OpenID Connect relying party — with `openid-client` holding the client
+ * end, so the id_token is validated by a library that has never seen this
+ * codebase rather than by assertions written next to the code that signs it.
+ *
  * This is the list the connectors effectively impose. If every check here
  * passes, ChatGPT and Claude connect; if one fails, one of them says
  * "connection failed" and tells you nothing else.
@@ -46,6 +51,12 @@ export interface ConformanceOptions {
   sessionCookie?: string
   /** The scopes to ask for. Defaults to what the AS metadata advertises. */
   scopes?: string[]
+  /**
+   * Run the OpenID Connect section. Undefined means "yes if discovery says the
+   * server is an OP", which is the useful default: an OAuth-only deployment
+   * should not fail a check for a thing it never claimed to be.
+   */
+  oidc?: boolean
   log?: (line: string) => void
 }
 
@@ -175,6 +186,22 @@ export async function runConformance(opts: ConformanceOptions): Promise<Conforma
       secret: Secret.fromBase32(base32),
     })
 
+    // A TOTP step is single use — that is the replay guard — so two successful
+    // logins inside the same 30 seconds is one login and one refusal. Every
+    // check below that signs in again goes through here, which waits for the
+    // next step rather than pretending the second attempt failed for a reason.
+    let lastStep = -1
+    async function freshTotp(): Promise<string> {
+      for (;;) {
+        const step = Math.floor(Date.now() / 30_000)
+        if (step !== lastStep) {
+          lastStep = step
+          return totp.generate()
+        }
+        await new Promise(r => setTimeout(r, (step + 1) * 30_000 - Date.now() + 250))
+      }
+    }
+
     // ── discovery ─────────────────────────────────────────────────────
     step('discovery documents')
     const prm = await call('/.well-known/oauth-protected-resource')
@@ -199,7 +226,10 @@ export async function runConformance(opts: ConformanceOptions): Promise<Conforma
     ok('registration_endpoint', asBody.registration_endpoint === `${BASE}/oauth/register`)
     ok('revocation_endpoint', asBody.revocation_endpoint === `${BASE}/oauth/revoke`)
     ok('S256 only', JSON.stringify(asBody.code_challenge_methods_supported) === JSON.stringify(['S256']))
-    ok('public clients only', JSON.stringify(asBody.token_endpoint_auth_methods_supported) === JSON.stringify(['none']))
+    ok('token endpoint auth methods are public plus the two secret ones',
+      JSON.stringify(asBody.token_endpoint_auth_methods_supported)
+      === JSON.stringify(['none', 'client_secret_basic', 'client_secret_post']),
+      asBody.token_endpoint_auth_methods_supported)
     ok('iss parameter supported', asBody.authorization_response_iss_parameter_supported === true)
     ok('CIMD supported', asBody.client_id_metadata_document_supported === true)
 
@@ -252,7 +282,7 @@ export async function runConformance(opts: ConformanceOptions): Promise<Conforma
     ok('wrong password refused', badLogin.status === 401, badLogin.status)
 
     const login = await call('/oauth/login', form({
-      username, password, code: totp.generate(), csrf: loginCsrf,
+      username, password, code: await freshTotp(), csrf: loginCsrf,
     }))
     ok('login redirects', login.status === 302, login.status)
     ok('session cookie set', jar.has(opts.sessionCookie ?? 'c4_auth'), [...jar.keys()])
@@ -523,6 +553,526 @@ export async function runConformance(opts: ConformanceOptions): Promise<Conforma
     const afterLogout = await call(`/oauth/authorize?${q3}`)
     ok('authorize now asks for a login', afterLogout.status === 200
       && (await afterLogout.text()).includes('Sign in'), afterLogout.status)
+
+    // ── OpenID Connect ────────────────────────────────────────────────
+    // Everything above proves the server is an OAuth 2.1 authorization server.
+    // Everything below proves it is an OpenID Provider, and it proves it with
+    // openid-client driving as a real relying party rather than with hand-
+    // rolled assertions: a library that accepts the id_token is worth more
+    // than a test that agrees with the code that produced it.
+    const openidAdvertised = Array.isArray(asBody.scopes_supported) && asBody.scopes_supported.includes('openid')
+    if (opts.oidc === true || (opts.oidc !== false && openidAdvertised)) {
+      await oidcChecks({ freshTotp, wanted, asMetadata: asBody, publicClientId: clientId })
+    }
+  }
+
+  interface OidcContext {
+    freshTotp: () => Promise<string>
+    wanted: string[]
+    /** The RFC 8414 document, so the two discovery documents can be compared. */
+    asMetadata: any
+    /** The public client the OAuth section registered. */
+    publicClientId: string
+  }
+
+  async function oidcChecks(ctx: OidcContext): Promise<void> {
+    let oidc: typeof import('openid-client')
+    try {
+      oidc = await import('openid-client')
+    }
+    catch {
+      throw new Error('the --oidc section needs openid-client installed (npm i -D openid-client)')
+    }
+    const { createRemoteJWKSet, decodeProtectedHeader, jwtVerify } = await import('jose')
+
+    const RP_REDIRECT = 'http://127.0.0.1:9/rp'
+    const RP_LOGOUT = 'http://127.0.0.1:9/bye'
+    const resourceScope = ctx.wanted.filter(s => !['openid', 'email', 'profile'].includes(s))[0]
+    const fullScope = ['openid', 'email', 'profile', resourceScope].filter(Boolean).join(' ')
+    /** The CLI is only reachable when the caller gave us database access. */
+    const canAdmin = throwaway || Boolean(opts.dbUrl)
+    const asBody = ctx.asMetadata
+    const basic = (id: string, secret: string) => `Basic ${Buffer.from(`${id}:${secret}`).toString('base64')}`
+
+    // ── discovery ─────────────────────────────────────────────────────
+    step('OpenID Provider metadata')
+    const disco = await call('/.well-known/openid-configuration')
+    const op: any = await disco.json()
+    ok('openid-configuration 200', disco.status === 200, disco.status)
+    ok('issuer matches', op.issuer === BASE, op.issuer)
+    ok('authorization_endpoint', op.authorization_endpoint === `${BASE}/oauth/authorize`)
+    ok('token_endpoint', op.token_endpoint === `${BASE}/oauth/token`)
+    ok('userinfo_endpoint', op.userinfo_endpoint === `${BASE}/oauth/userinfo`)
+    ok('jwks_uri', op.jwks_uri === `${BASE}/oauth/jwks.json`, op.jwks_uri)
+    ok('registration_endpoint', op.registration_endpoint === `${BASE}/oauth/register`)
+    ok('revocation_endpoint', op.revocation_endpoint === `${BASE}/oauth/revoke`)
+    ok('end_session_endpoint', op.end_session_endpoint === `${BASE}/oauth/end_session`)
+    ok('code only', JSON.stringify(op.response_types_supported) === JSON.stringify(['code']))
+    ok('query response mode only', JSON.stringify(op.response_modes_supported) === JSON.stringify(['query']))
+    ok('public subjects', JSON.stringify(op.subject_types_supported) === JSON.stringify(['public']))
+    ok('ES256 id_tokens', JSON.stringify(op.id_token_signing_alg_values_supported) === JSON.stringify(['ES256']))
+    ok('the OIDC scopes are advertised',
+      ['openid', 'email', 'profile'].every(s => op.scopes_supported?.includes(s)), op.scopes_supported)
+    ok('the resource scopes are still advertised',
+      !resourceScope || op.scopes_supported.includes(resourceScope), op.scopes_supported)
+    for (const claim of ['sub', 'iss', 'aud', 'exp', 'iat', 'auth_time', 'nonce', 'at_hash', 'sid', 'email', 'email_verified', 'name', 'preferred_username', 'updated_at']) {
+      ok(`claims_supported names ${claim}`, op.claims_supported?.includes(claim), op.claims_supported)
+    }
+    ok('prompt values advertised',
+      JSON.stringify(op.prompt_values_supported) === JSON.stringify(['none', 'login', 'consent']), op.prompt_values_supported)
+    ok('request and claims parameters are honestly refused',
+      op.claims_parameter_supported === false && op.request_parameter_supported === false)
+    ok('iss echoed on the redirect', op.authorization_response_iss_parameter_supported === true)
+    ok('CIMD still supported', op.client_id_metadata_document_supported === true)
+
+    const opMcp = await call('/.well-known/openid-configuration/mcp')
+    ok('the path-suffixed OP document is the same', JSON.stringify(await opMcp.json()) === JSON.stringify(op))
+
+    // The two discovery documents describe one server; a client that read the
+    // OAuth one must not be missing an endpoint the OIDC one has.
+    ok('the OAuth document agrees about jwks_uri', asBody.jwks_uri === op.jwks_uri, asBody.jwks_uri)
+    ok('the OAuth document agrees about userinfo_endpoint', asBody.userinfo_endpoint === op.userinfo_endpoint)
+    ok('the OAuth document agrees about end_session_endpoint', asBody.end_session_endpoint === op.end_session_endpoint)
+    ok('the two documents advertise the same scopes',
+      JSON.stringify(asBody.scopes_supported) === JSON.stringify(op.scopes_supported))
+    ok('the two documents advertise the same auth methods',
+      JSON.stringify(asBody.token_endpoint_auth_methods_supported) === JSON.stringify(op.token_endpoint_auth_methods_supported))
+
+    // ── jwks ──────────────────────────────────────────────────────────
+    step('signing keys')
+    const jwksRes = await call('/oauth/jwks.json')
+    const jwksBody: any = await jwksRes.json()
+    ok('jwks 200', jwksRes.status === 200, jwksRes.status)
+    ok('jwks is cacheable', (jwksRes.headers.get('cache-control') || '').includes('max-age=300'))
+    ok('jwks has at least one key', Array.isArray(jwksBody.keys) && jwksBody.keys.length >= 1, jwksBody)
+    const firstKey = jwksBody.keys[0]
+    ok('the key is an ES256 signing key', firstKey.kty === 'EC' && firstKey.crv === 'P-256'
+      && firstKey.alg === 'ES256' && firstKey.use === 'sig', firstKey)
+    ok('the key has a kid', typeof firstKey.kid === 'string' && firstKey.kid.length > 0)
+    ok('no private member is ever published',
+      jwksBody.keys.every((k: any) => !('d' in k)), Object.keys(firstKey))
+
+    if (canAdmin) {
+      const listed = JSON.parse(cli(['keys', 'list', '--json']))
+      ok('exactly one key is current', listed.filter((k: any) => k.is_current).length === 1,
+        listed.map((k: any) => ({ kid: k.kid, current: k.is_current })))
+      ok('every published key is listed',
+        jwksBody.keys.every((k: any) => listed.some((r: any) => r.kid === k.kid)))
+    }
+
+    // ── a real relying party ──────────────────────────────────────────
+    step('register a confidential relying party')
+    const rpReg = await call('/oauth/register', json({
+      client_name: 'handroll conformance RP',
+      redirect_uris: [RP_REDIRECT],
+      post_logout_redirect_uris: [RP_LOGOUT],
+      token_endpoint_auth_method: 'client_secret_basic',
+      grant_types: ['authorization_code', 'refresh_token'],
+      response_types: ['code'],
+    }))
+    const rp: any = await rpReg.json()
+    ok('registration 201', rpReg.status === 201, rp)
+    ok('a client secret is issued', typeof rp.client_secret === 'string' && rp.client_secret.startsWith('c4cs_'),
+      rp.client_secret ? `${String(rp.client_secret).slice(0, 5)}…` : rp.client_secret)
+    ok('the secret does not expire', rp.client_secret_expires_at === 0, rp.client_secret_expires_at)
+    ok('the auth method is echoed', rp.token_endpoint_auth_method === 'client_secret_basic')
+    ok('post_logout_redirect_uris echoed',
+      JSON.stringify(rp.post_logout_redirect_uris) === JSON.stringify([RP_LOGOUT]), rp.post_logout_redirect_uris)
+    const rpId: string = rp.client_id
+    const rpSecret: string = rp.client_secret
+
+    const badLogout = await call('/oauth/register', json({
+      redirect_uris: [RP_REDIRECT],
+      post_logout_redirect_uris: ['https://evil.example/bye'],
+    }))
+    ok('an off-allowlist post_logout_redirect_uri is refused', badLogout.status === 400, badLogout.status)
+
+    // openid-client does the whole protocol from here: it validates the
+    // signature against the JWKS, the issuer, the audience, the expiry, the
+    // nonce and at_hash. Every claim assertion below runs on a token a real
+    // library already agreed to accept.
+    const config = await oidc.discovery(
+      new URL(BASE),
+      rpId,
+      { client_secret: rpSecret },
+      oidc.ClientSecretBasic(rpSecret),
+      { execute: [oidc.allowInsecureRequests] },
+    )
+    ok('openid-client completed discovery', config.serverMetadata().issuer === BASE)
+
+    /**
+     * Walk an authorization request the way a browser would: login page,
+     * consent page, redirect. Returns where it ended up and what it had to
+     * show the human on the way.
+     */
+    async function drive(url: string, { approve = true } = {}): Promise<{
+      location: string | null
+      status: number
+      body: string
+      sawLogin: boolean
+      sawConsent: boolean
+    }> {
+      let res = await call(url)
+      let sawLogin = false
+      let sawConsent = false
+      for (let i = 0; i < 6; i++) {
+        if (res.status === 302) {
+          const loc = res.headers.get('location') ?? ''
+          if (loc.startsWith('/')) {
+            res = await call(loc)
+            continue
+          }
+          return { location: loc, status: 302, body: '', sawLogin, sawConsent }
+        }
+        const body = res.status === 200 ? await res.text() : ''
+        if (res.status === 200 && /name="password"/.test(body)) {
+          sawLogin = true
+          const f = hiddenFields(body)
+          res = await call('/oauth/login', form({
+            ...f, username, password, code: await ctx.freshTotp(),
+          }))
+          continue
+        }
+        if (res.status === 200 && /action="\/oauth\/consent"/.test(body)) {
+          sawConsent = true
+          if (!approve) return { location: null, status: 200, body, sawLogin, sawConsent }
+          const f = hiddenFields(body)
+          res = await call('/oauth/consent', form({ ...f, decision: 'approve' }))
+          continue
+        }
+        return { location: null, status: res.status, body, sawLogin, sawConsent }
+      }
+      throw new Error('the authorization request never settled')
+    }
+
+    /** One complete relying-party sign-in, library-validated. */
+    async function signIn(params: Record<string, string> = {}, driveOpts = {}) {
+      const codeVerifier = oidc.randomPKCECodeVerifier()
+      const codeChallenge = await oidc.calculatePKCECodeChallenge(codeVerifier)
+      const state = oidc.randomState()
+      const nonce = oidc.randomNonce()
+      const url = oidc.buildAuthorizationUrl(config, {
+        redirect_uri: RP_REDIRECT,
+        scope: fullScope,
+        code_challenge: codeChallenge,
+        code_challenge_method: 'S256',
+        state,
+        nonce,
+        ...params,
+      })
+      const walked = await drive(url.href, driveOpts)
+      return { walked, codeVerifier, state, nonce, url }
+    }
+
+    async function exchange(walked: { location: string | null }, codeVerifier: string, state: string, nonce: string) {
+      return oidc.authorizationCodeGrant(config, new URL(walked.location!), {
+        pkceCodeVerifier: codeVerifier,
+        expectedState: state,
+        expectedNonce: nonce,
+        idTokenExpected: true,
+      })
+    }
+
+    /**
+     * The same exchange without the library, for the two cases where the
+     * library would be in the way: a grant with no `openid` in it (nothing to
+     * validate) and the one straight after a key rotation (openid-client
+     * rightly caches the JWKS, and the point of that check is the *published*
+     * key set, freshly read).
+     */
+    async function rawExchange(walked: { location: string | null }, codeVerifier: string): Promise<any> {
+      const code = new URL(walked.location!).searchParams.get('code')!
+      const res = await call('/oauth/token', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded',
+          'authorization': basic(rpId, rpSecret),
+        },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code,
+          redirect_uri: RP_REDIRECT,
+          code_verifier: codeVerifier,
+        }).toString(),
+      })
+      return { status: res.status, body: await res.json() as any }
+    }
+
+    // The id_token can only carry an email and a name if the account has
+    // them; set them so "the claim is present when the scope is granted" is
+    // testing the scope and not the fixture.
+    let expectEmail = ''
+    let expectName = ''
+    if (canAdmin) {
+      expectEmail = `${username}@handroll.test`
+      expectName = 'Conformance Subject'
+      cli(['user', 'set-email', username, expectEmail])
+      cli(['user', 'set-name', username, expectName])
+    }
+
+    // ── the flow ──────────────────────────────────────────────────────
+    step('authorization code flow as an OIDC relying party')
+    const first = await signIn()
+    ok('the login page was shown', first.walked.sawLogin)
+    ok('the consent screen was shown', first.walked.sawConsent)
+    ok('it came back to the registered redirect_uri',
+      (first.walked.location ?? '').startsWith(RP_REDIRECT), first.walked.location)
+
+    const authorizeUrl = first.url
+    ok('the authorization URL carried PKCE', authorizeUrl.searchParams.get('code_challenge_method') === 'S256')
+    ok('the authorization URL carried a nonce', Boolean(authorizeUrl.searchParams.get('nonce')))
+
+    const tokens = await exchange(first.walked, first.codeVerifier, first.state, first.nonce)
+    ok('openid-client accepted the token response and the id_token', Boolean(tokens.id_token))
+    ok('an access token came with it', Boolean(tokens.access_token))
+    ok('a refresh token came with it', Boolean(tokens.refresh_token))
+    ok('scope echoed', tokens.scope === fullScope, tokens.scope)
+
+    const claims: any = tokens.claims()
+    ok('sub is present and is not the username', Boolean(claims.sub) && claims.sub !== username, claims.sub)
+    ok('iss is us', claims.iss === BASE)
+    ok('aud is the relying party', claims.aud === rpId, claims.aud)
+    ok('the id_token expires in an hour', claims.exp - claims.iat === 3600, claims.exp - claims.iat)
+    ok('auth_time is a sane recent second',
+      typeof claims.auth_time === 'number'
+      && claims.auth_time <= claims.iat
+      && claims.iat - claims.auth_time < 600, { auth_time: claims.auth_time, iat: claims.iat })
+    ok('sid names the browser session', typeof claims.sid === 'string' && claims.sid.length > 0, claims.sid)
+    ok('at_hash is 22 base64url characters', /^[A-Za-z0-9_-]{22}$/.test(claims.at_hash ?? ''), claims.at_hash)
+    ok('preferred_username is the account', claims.preferred_username === username, claims.preferred_username)
+    if (canAdmin) {
+      ok('email is claimed when the email scope was granted', claims.email === expectEmail, claims.email)
+      ok('an operator-set address is never claimed as verified', claims.email_verified === false, claims.email_verified)
+      ok('name is claimed when the profile scope was granted', claims.name === expectName, claims.name)
+    }
+    ok('updated_at is a unix second', typeof claims.updated_at === 'number' && claims.updated_at > 0, claims.updated_at)
+
+    const header: any = decodeProtectedHeader(tokens.id_token!)
+    ok('the id_token names its key', typeof header.kid === 'string' && header.kid.length > 0, header)
+    ok('the id_token is ES256', header.alg === 'ES256', header.alg)
+    ok('the kid is one the jwks publishes', jwksBody.keys.some((k: any) => k.kid === header.kid), header.kid)
+    const firstIdToken = tokens.id_token!
+    const firstSub = claims.sub
+
+    // ── userinfo ──────────────────────────────────────────────────────
+    step('userinfo')
+    const info: any = await oidc.fetchUserInfo(config, tokens.access_token, firstSub)
+    ok('userinfo agrees about sub', info.sub === firstSub, info.sub)
+    ok('userinfo agrees about preferred_username', info.preferred_username === claims.preferred_username)
+    if (canAdmin) {
+      ok('userinfo agrees about email', info.email === claims.email, info.email)
+      ok('userinfo agrees about name', info.name === claims.name)
+    }
+
+    const rawInfo = await call('/oauth/userinfo', { headers: { authorization: `Bearer ${tokens.access_token}` }, noCookies: true })
+    ok('userinfo is no-store', (rawInfo.headers.get('cache-control') || '').includes('no-store'))
+    ok('userinfo allows any origin', rawInfo.headers.get('access-control-allow-origin') === '*')
+
+    // An access token without `openid` has no business reading a person.
+    if (resourceScope) {
+      const ro = await signIn({ scope: resourceScope })
+      const roTok = await rawExchange(ro.walked, ro.codeVerifier)
+      ok('a grant without openid gets no id_token', roTok.status === 200 && roTok.body.id_token === undefined, roTok.body.id_token)
+      const noOpenid = await call('/oauth/userinfo', {
+        headers: { authorization: `Bearer ${roTok.body.access_token}` },
+        noCookies: true,
+      })
+      ok('userinfo refuses a token that was never an OIDC token', noOpenid.status === 403, noOpenid.status)
+      ok('and the challenge says insufficient_scope',
+        (noOpenid.headers.get('www-authenticate') || '').includes('insufficient_scope'), noOpenid.headers.get('www-authenticate'))
+    }
+
+    // ── refresh ───────────────────────────────────────────────────────
+    step('refresh mints a fresh id_token')
+    const refreshed: any = await oidc.refreshTokenGrant(config, tokens.refresh_token!)
+    ok('refresh returned an id_token', Boolean(refreshed.id_token))
+    ok('it is a different id_token', refreshed.id_token !== firstIdToken)
+    const rClaims: any = refreshed.claims()
+    ok('same subject', rClaims.sub === firstSub)
+    ok('same session', rClaims.sid === claims.sid, { before: claims.sid, after: rClaims.sid })
+    ok('same authentication instant', rClaims.auth_time === claims.auth_time)
+    ok('no nonce on a refresh — there was no authorization request to carry one', rClaims.nonce === undefined, rClaims.nonce)
+    ok('at_hash binds the new access token, not the old one', rClaims.at_hash !== claims.at_hash)
+
+    // ── scope discipline ──────────────────────────────────────────────
+    step('claims follow the scopes, not the account')
+    const bare = await signIn({ scope: 'openid' })
+    const bareTokens = await exchange(bare.walked, bare.codeVerifier, bare.state, bare.nonce)
+    const bareClaims: any = bareTokens.claims()
+    ok('sub is stable across sign-ins', bareClaims.sub === firstSub, { first: firstSub, second: bareClaims.sub })
+    ok('no email without the email scope', bareClaims.email === undefined, bareClaims.email)
+    ok('no email_verified without the email scope', bareClaims.email_verified === undefined)
+    ok('no name without the profile scope', bareClaims.name === undefined, bareClaims.name)
+    ok('no preferred_username without the profile scope', bareClaims.preferred_username === undefined)
+    const bareInfo: any = await oidc.fetchUserInfo(config, bareTokens.access_token, firstSub)
+    ok('userinfo is just as narrow', bareInfo.email === undefined && bareInfo.preferred_username === undefined, bareInfo)
+
+    // ── prompt ────────────────────────────────────────────────────────
+    step('prompt and max_age')
+    const silent = await call(oidc.buildAuthorizationUrl(config, {
+      redirect_uri: RP_REDIRECT,
+      scope: 'openid',
+      code_challenge: await oidc.calculatePKCECodeChallenge(oidc.randomPKCECodeVerifier()),
+      code_challenge_method: 'S256',
+      state: 'silent',
+      prompt: 'none',
+    }).href)
+    ok('prompt=none with a session and consent goes straight through', silent.status === 302, silent.status)
+    ok('and it carries a code', Boolean(new URL(silent.headers.get('location')!).searchParams.get('code')))
+
+    const reconsent = await signIn({ prompt: 'consent' }, { approve: false })
+    ok('prompt=consent asks again even though consent is remembered', reconsent.walked.sawConsent)
+    ok('and does not ask for a password again', !reconsent.walked.sawLogin)
+
+    const relogin = await signIn({ prompt: 'login' }, { approve: false })
+    ok('prompt=login asks for a password even with a live session', relogin.walked.sawLogin)
+
+    // Two seconds later, a one-second session is not a session.
+    await new Promise(r => setTimeout(r, 2000))
+    const stale = await signIn({ max_age: '1' }, { approve: false })
+    ok('max_age=1 forces a fresh login', stale.walked.sawLogin)
+
+    // Signed out, prompt=none is the silent check that says "send them to log in".
+    await call('/oauth/logout', { method: 'POST' })
+    const silentOut = await call(oidc.buildAuthorizationUrl(config, {
+      redirect_uri: RP_REDIRECT,
+      scope: 'openid',
+      code_challenge: await oidc.calculatePKCECodeChallenge(oidc.randomPKCECodeVerifier()),
+      code_challenge_method: 'S256',
+      state: 'silent-out',
+      prompt: 'none',
+    }).href)
+    ok('prompt=none without a session redirects rather than rendering', silentOut.status === 302, silentOut.status)
+    const silentErr = new URL(silentOut.headers.get('location')!)
+    ok('the error is login_required', silentErr.searchParams.get('error') === 'login_required', silentErr.search)
+    ok('it goes to the registered redirect_uri', silentErr.href.startsWith(RP_REDIRECT), silentErr.href)
+    ok('state is echoed on the error', silentErr.searchParams.get('state') === 'silent-out')
+
+    const badMode = await call(oidc.buildAuthorizationUrl(config, {
+      redirect_uri: RP_REDIRECT,
+      scope: 'openid',
+      code_challenge: await oidc.calculatePKCECodeChallenge(oidc.randomPKCECodeVerifier()),
+      code_challenge_method: 'S256',
+      state: 'mode',
+      response_mode: 'fragment',
+    }).href)
+    ok('an unsupported response_mode is an error redirect', badMode.status === 302
+      && new URL(badMode.headers.get('location')!).searchParams.get('error') === 'invalid_request', badMode.status)
+
+    // ── logout ────────────────────────────────────────────────────────
+    step('RP-initiated logout')
+    const again = await signIn()
+    const againTokens = await exchange(again.walked, again.codeVerifier, again.state, again.nonce)
+    ok('signed back in', Boolean(againTokens.id_token))
+
+    const endUrl = oidc.buildEndSessionUrl(config, {
+      id_token_hint: againTokens.id_token!,
+      post_logout_redirect_uri: RP_LOGOUT,
+      state: 'bye-now',
+    })
+    const ended = await call(endUrl.href)
+    ok('end_session redirects to the registered logout URI', ended.status === 302, ended.status)
+    const endedAt = new URL(ended.headers.get('location')!)
+    ok('it is the registered URI exactly', `${endedAt.origin}${endedAt.pathname}` === RP_LOGOUT, endedAt.href)
+    ok('state is echoed', endedAt.searchParams.get('state') === 'bye-now')
+
+    const afterLogout = await call(`/oauth/authorize?${new URLSearchParams({
+      response_type: 'code', client_id: rpId, redirect_uri: RP_REDIRECT, scope: 'openid',
+      state: 'after', code_challenge: await oidc.calculatePKCECodeChallenge(oidc.randomPKCECodeVerifier()),
+      code_challenge_method: 'S256',
+    })}`)
+    ok('the browser session is gone', afterLogout.status === 200
+      && (await afterLogout.text()).includes('Sign in'), afterLogout.status)
+
+    // An unregistered target is never followed, whatever the hint says.
+    const forged = await call(`/oauth/end_session?${new URLSearchParams({
+      id_token_hint: againTokens.id_token!,
+      post_logout_redirect_uri: 'https://evil.example/bye',
+    })}`)
+    ok('an unregistered post_logout_redirect_uri renders instead of redirecting', forged.status === 200, forged.status)
+    ok('and the page says so', (await forged.text()).includes('Signed out'))
+
+    const noHint = await call('/oauth/end_session')
+    ok('end_session with no hint at all still signs you out and renders', noHint.status === 200, noHint.status)
+
+    // ── client authentication ─────────────────────────────────────────
+    step('confidential client authentication')
+
+    const wrongSecret = await call('/oauth/token', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        'authorization': basic(rpId, 'c4cs_not-the-secret'),
+      },
+      body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: 'c4rt_whatever' }).toString(),
+    })
+    ok('a wrong client secret is 401', wrongSecret.status === 401, wrongSecret.status)
+    ok('the error is invalid_client', (await wrongSecret.json() as any).error === 'invalid_client')
+    ok('and it says which scheme to use',
+      (wrongSecret.headers.get('www-authenticate') || '').startsWith('Basic realm='), wrongSecret.headers.get('www-authenticate'))
+
+    const noSecret = await call('/oauth/token', form({
+      grant_type: 'refresh_token', client_id: rpId, refresh_token: 'c4rt_whatever',
+    }))
+    ok('a confidential client that presents nothing is refused', noSecret.status === 401, noSecret.status)
+    ok('the error is invalid_client', (await noSecret.json() as any).error === 'invalid_client')
+
+    const wrongMethod = await call('/oauth/token', form({
+      grant_type: 'refresh_token', client_id: rpId, client_secret: rpSecret, refresh_token: 'c4rt_whatever',
+    }))
+    ok('the right secret by the wrong method is refused', wrongMethod.status === 401, wrongMethod.status)
+
+    // The public client from the OAuth section above, turning up with a secret
+    // it was never issued.
+    const publicWithSecret = await call('/oauth/token', form({
+      grant_type: 'refresh_token', client_id: ctx.publicClientId, client_secret: 'c4cs_invented', refresh_token: 'c4rt_whatever',
+    }))
+    ok('a public client presenting a secret is refused',
+      publicWithSecret.status === 401 || publicWithSecret.status === 400, publicWithSecret.status)
+    ok('the error is invalid_client', (await publicWithSecret.json() as any).error === 'invalid_client')
+
+    const goodAuth = await call('/oauth/token', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        'authorization': basic(rpId, rpSecret),
+      },
+      body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: 'c4rt_definitely-not-a-token' }).toString(),
+    })
+    ok('the right secret gets past authentication and fails on the grant instead',
+      goodAuth.status === 400 && (await goodAuth.json() as any).error === 'invalid_grant', goodAuth.status)
+
+    // ── key rotation ──────────────────────────────────────────────────
+    if (canAdmin) {
+      step('key rotation')
+      const beforeKid = header.kid
+      cli(['keys', 'rotate'])
+
+      const rotatedJwks: any = await (await call('/oauth/jwks.json')).json()
+      ok('the jwks publishes both keys', rotatedJwks.keys.length >= 2, rotatedJwks.keys.length)
+      ok('the old key is still published', rotatedJwks.keys.some((k: any) => k.kid === beforeKid))
+
+      const listed = JSON.parse(cli(['keys', 'list', '--json']))
+      ok('exactly one key is current after a rotation', listed.filter((k: any) => k.is_current).length === 1)
+      const newKid = listed.find((k: any) => k.is_current).kid
+      ok('the current key is a new one', newKid !== beforeKid, { before: beforeKid, after: newKid })
+
+      const post = await signIn({ scope: 'openid' })
+      const postTok = await rawExchange(post.walked, post.codeVerifier)
+      ok('a token minted after the rotation still comes back', postTok.status === 200, postTok.body)
+      const postHeader: any = decodeProtectedHeader(postTok.body.id_token)
+      ok('a token minted after the rotation uses the new key', postHeader.kid === newKid, postHeader.kid)
+
+      // A fresh key set, because the point is that a client which re-fetches
+      // the JWKS can still verify what it was holding before the rotation.
+      const remote = createRemoteJWKSet(new URL(`${BASE}/oauth/jwks.json`))
+      const newOk = await jwtVerify(postTok.body.id_token, remote, { issuer: BASE, audience: rpId })
+        .then(() => true).catch((e: any) => String(e?.message ?? e))
+      ok('the new id_token verifies against the published keys', newOk === true, newOk)
+      const oldOk = await jwtVerify(firstIdToken, remote, { issuer: BASE, audience: rpId })
+        .then(() => true).catch((e: any) => String(e?.message ?? e))
+      ok('an id_token from before the rotation still verifies', oldOk === true, oldOk)
+    }
   }
 
   let failure: Error | null = null

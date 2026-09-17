@@ -17,6 +17,7 @@ import {
   getCookie,
   getMethod,
   getQuery,
+  getRequestHeader,
   getRequestURL,
   readBody,
   sendRedirect,
@@ -26,7 +27,7 @@ import {
 } from 'h3'
 import type { EventHandler } from 'h3'
 
-import { scopeDescriptions } from '../config.js'
+import { OIDC_SCOPE, scopeDescriptions } from '../config.js'
 import { clientIp, cors, handledPreflight, html, isHttps, noStore, readFormOrJson, safeReturnTo } from '../http.js'
 import {
   FLOW_TTL_MS, START_RATE_LIMIT, authorizeUrl, emailAllowed, exchangeCode, fetchDiscovery,
@@ -41,9 +42,19 @@ import {
 import {
   authorizeFields, errorRedirect, hasConsent, issueCode, readAuthorizeParams, validateAuthorize,
 } from '../oauth/authorize.js'
-import { authorizationServerMetadata as asMetadata, protectedResourceMetadata as prMetadata } from '../oauth/metadata.js'
+import {
+  authorizationServerMetadata as asMetadata,
+  openidProviderMetadata as oidcMetadata,
+  protectedResourceMetadata as prMetadata,
+} from '../oauth/metadata.js'
+import { evaluatePrompt, returnToWithoutForcedLogin } from '../oauth/prompt.js'
+import { resolveClient } from '../oauth/clients.js'
 import { handleRegister } from '../oauth/register.js'
 import { handleRevoke, handleTokenRequest } from '../oauth/token.js'
+import { verifyOurIdToken } from '../oidc/idtoken.js'
+import { jwksDocument } from '../oidc/keys.js'
+import { postLogoutRedirect, postLogoutUriAllowed } from '../oidc/logout.js'
+import { userInfoFor } from '../oidc/userinfo.js'
 import { requireBearer } from '../resource/index.js'
 import type { AuthRuntime } from '../runtime.js'
 import { safeEqual } from '../tokens.js'
@@ -75,12 +86,46 @@ export function protectedResourceMetadataHandler(rt: AuthRuntime): EventHandler 
 }
 
 /**
+ * OpenID Discovery. Serve at /.well-known/openid-configuration and, for
+ * symmetry with the OAuth pair, at the path-suffixed spelling too — a client
+ * that appends the resource path should not get a 404 that reads as "no OIDC
+ * here".
+ */
+export function openidConfigurationHandler(rt: AuthRuntime): EventHandler {
+  return metadataHandler(() => oidcMetadata(rt.config))
+}
+
+/**
+ * GET /oauth/jwks.json — the public halves of every key we still vouch for.
+ *
+ * Cacheable for five minutes. A retired key stays in here for a day, which is
+ * what makes a rotation invisible to anything already in flight; a client that
+ * cached this document five minutes ago can still verify everything it holds.
+ */
+export function jwksHandler(rt: AuthRuntime): EventHandler {
+  return defineEventHandler(async (event) => {
+    if (handledPreflight(event)) return null
+    cors(event)
+    const m = getMethod(event)
+    if (m !== 'GET' && m !== 'HEAD') {
+      throw createError({ statusCode: 405, statusMessage: 'Method Not Allowed' })
+    }
+    setResponseHeader(event, 'Cache-Control', 'public, max-age=300')
+    return jwksDocument(rt)
+  })
+}
+
+/**
  * GET /oauth/authorize.
  *
- * Four outcomes: an HTML error (client or redirect_uri unproven), an error
- * redirect (everything else), the login page with this whole request as the
- * return_to, or the consent screen — unless consent already covers these
- * scopes, in which case straight to the code.
+ * Five outcomes: an HTML error (client or redirect_uri unproven), an error
+ * redirect (everything else, including a `prompt=none` that cannot be
+ * honoured), the login page with this whole request as the return_to, the
+ * consent screen, or straight to a code.
+ *
+ * Which one is not decided here — `evaluatePrompt` decides, from the session,
+ * the stored consent and what the request asked for. This function only knows
+ * how to render each answer.
  */
 export function authorizeHandler(rt: AuthRuntime): EventHandler {
   return defineEventHandler(async (event) => {
@@ -96,18 +141,38 @@ export function authorizeHandler(rt: AuthRuntime): EventHandler {
     }
 
     const session = await readSession(rt, event)
-    if (!session) {
-      // Keep the exact request so the login POST can resume it verbatim.
-      const returnTo = `/oauth/authorize${url.search}`
+    const consented = session
+      ? await hasConsent(rt, session.user.id, check.client.clientId, check.scopes)
+      : false
+
+    const decision = evaluatePrompt({
+      prompt: check.prompt,
+      maxAge: check.maxAge,
+      hasSession: Boolean(session),
+      // created_at is the authentication instant: sessions here never slide.
+      authTime: session?.session.createdAt ?? null,
+      hasConsent: consented,
+    })
+
+    if (decision.action === 'error') {
+      return sendRedirect(event, errorRedirect(rt, check.redirectUri, decision.error, decision.description, check.params.state), 302)
+    }
+
+    if (decision.action === 'login') {
+      // Keep the exact request so the login POST can resume it verbatim —
+      // minus `prompt=login`, which the login about to happen satisfies and
+      // which would otherwise demand another one, forever.
+      const returnTo = `/oauth/authorize${returnToWithoutForcedLogin(url.search)}`
       return html(event, rt.ui.loginPage({
         csrf: issueLoginCsrf(rt, event),
         returnTo,
+        username: check.params.loginHint || undefined,
         clientName: check.client.name,
         providers: googleProviders(rt.config.google, returnTo),
       }))
     }
 
-    if (await hasConsent(rt, session.user.id, check.client.clientId, check.scopes)) {
+    if (decision.action === 'issue' && session) {
       const location = await issueCode(rt, {
         user: session.user,
         client: check.client,
@@ -115,6 +180,8 @@ export function authorizeHandler(rt: AuthRuntime): EventHandler {
         scopes: check.scopes,
         params: check.params,
         ip: clientIp(event),
+        authTime: session.session.createdAt,
+        sid: session.session.id,
       })
       return sendRedirect(event, location, 302)
     }
@@ -123,8 +190,8 @@ export function authorizeHandler(rt: AuthRuntime): EventHandler {
       clientName: check.client.name,
       clientId: check.client.clientId,
       scopes: check.scopes,
-      username: session.user.username,
-      csrf: sessionCsrf(rt, session.raw),
+      username: session!.user.username,
+      csrf: sessionCsrf(rt, session!.raw),
       fields: authorizeFields(check.params),
       scopeFallback: scopeDescriptions(rt.config),
     }))
@@ -193,12 +260,19 @@ export function consentHandler(rt: AuthRuntime): EventHandler {
       scopes: check.scopes,
       params: check.params,
       ip,
+      authTime: session.session.createdAt,
+      sid: session.session.id,
     })
     return sendRedirect(event, location, 302)
   })
 }
 
-/** POST /oauth/token. Public client, PKCE only, no client secret. */
+/**
+ * POST /oauth/token.
+ *
+ * PKCE is mandatory for everybody. A client registered as confidential also
+ * has to present its secret, by the method it registered for.
+ */
 export function tokenHandler(rt: AuthRuntime): EventHandler {
   return defineEventHandler(async (event) => {
     if (handledPreflight(event)) return null
@@ -209,12 +283,14 @@ export function tokenHandler(rt: AuthRuntime): EventHandler {
     }
 
     const body = await readFormOrJson(event)
-    const result = await handleTokenRequest(rt, body, clientIp(event))
+    const result = await handleTokenRequest(rt, body, clientIp(event), getRequestHeader(event, 'authorization') ?? null)
 
     if (!result.ok) {
       setResponseStatus(event, result.status)
       if (result.status === 401) {
-        setResponseHeader(event, 'WWW-Authenticate', 'Bearer')
+        // RFC 6749 §5.2: a client that tried to authenticate with the header
+        // gets told which scheme to use; everything else gets the OAuth shape.
+        setResponseHeader(event, 'WWW-Authenticate', result.challenge ? 'Basic realm="oauth"' : 'Bearer')
       }
       return { error: result.error, error_description: result.description }
     }
@@ -265,7 +341,12 @@ export function revokeHandler(rt: AuthRuntime): EventHandler {
     }
 
     const body = await readFormOrJson(event)
-    await handleRevoke(rt, body, clientIp(event))
+    const result = await handleRevoke(rt, body, clientIp(event), getRequestHeader(event, 'authorization') ?? null)
+    if (!result.ok) {
+      setResponseStatus(event, result.status)
+      setResponseHeader(event, 'WWW-Authenticate', result.challenge ? 'Basic realm="oauth"' : 'Bearer')
+      return { error: result.error, error_description: result.description }
+    }
     setResponseStatus(event, 200)
     return {}
   })
@@ -291,6 +372,7 @@ export function loginPageHandler(rt: AuthRuntime): EventHandler {
     return html(event, rt.ui.loginPage({
       csrf: issueLoginCsrf(rt, event),
       returnTo: returnTo ?? undefined,
+      username: String(getQuery(event).login_hint ?? '') || undefined,
       providers: googleProviders(rt.config.google, returnTo),
     }))
   })
@@ -369,6 +451,108 @@ export function whoamiHandler(rt: AuthRuntime): EventHandler {
       scopes: ctx.scopes,
       tokenId: ctx.tokenId,
     }
+  })
+}
+
+/**
+ * GET|POST /oauth/userinfo — OIDC Core §5.3.
+ *
+ * Bearer-authenticated, and the bearer has to carry `openid`: an access token
+ * granted only resource scopes has no business reading the human's name. The
+ * 403 that says so is the same `insufficient_scope` challenge every other gate
+ * in this package emits, so a client already knows how to read it.
+ *
+ * Same CORS as the token endpoint — a browser-based RP calls this directly —
+ * and no-store, because the answer is about a person.
+ */
+export function userinfoHandler(rt: AuthRuntime): EventHandler {
+  return defineEventHandler(async (event) => {
+    if (handledPreflight(event)) return null
+    cors(event)
+    noStore(event)
+    const m = getMethod(event)
+    if (m !== 'GET' && m !== 'POST' && m !== 'HEAD') {
+      throw createError({ statusCode: 405, statusMessage: 'Method Not Allowed' })
+    }
+
+    const ctx = await requireBearer(rt, event, { scopes: [OIDC_SCOPE] })
+    const result = await userInfoFor(rt, ctx.userId, ctx.scopes)
+    if (!result.ok) {
+      setResponseStatus(event, result.status)
+      return { error: result.error, error_description: result.description }
+    }
+    return result.claims
+  })
+}
+
+/**
+ * GET|POST /oauth/end_session — OIDC RP-Initiated Logout 1.0.
+ *
+ * The session dies first and unconditionally. Only then does the question of
+ * where to send the browser arise, and the answer is either a URL this client
+ * registered in advance or the signed-out page. There is no third option:
+ * redirecting to a URL the request named would make this an open redirector
+ * with a specification to point at.
+ *
+ * `id_token_hint` is how the RP identifies itself. It is verified against our
+ * own keys — an unverifiable hint is ignored rather than fatal, because the
+ * logout still has to happen.
+ */
+export function endSessionHandler(rt: AuthRuntime): EventHandler {
+  return defineEventHandler(async (event) => {
+    if (handledPreflight(event)) return null
+    const m = getMethod(event)
+    if (m !== 'GET' && m !== 'POST') {
+      throw createError({ statusCode: 405, statusMessage: 'Method Not Allowed' })
+    }
+
+    const params: Record<string, string> = m === 'POST'
+      ? await readFormOrJson(event)
+      : Object.fromEntries(Object.entries(getQuery(event) as Record<string, any>).map(([k, v]) => [k, String(v ?? '')]))
+
+    const hint = String(params.id_token_hint ?? '')
+    const wanted = String(params.post_logout_redirect_uri ?? '')
+    const state = String(params.state ?? '')
+
+    // ── who is asking ───────────────────────────────────────────────────
+    let client: Awaited<ReturnType<typeof resolveClient>> | null = null
+    let hintRejected = false
+    if (hint) {
+      const verified = await verifyOurIdToken(rt, hint)
+      if (verified.ok) {
+        const aud = Array.isArray(verified.claims.aud) ? verified.claims.aud[0] : verified.claims.aud
+        if (aud) client = await resolveClient(rt, String(aud))
+      }
+      else {
+        hintRejected = true
+      }
+    }
+    if (!client && String(params.client_id ?? '')) {
+      client = await resolveClient(rt, String(params.client_id))
+    }
+
+    // ── end the session ─────────────────────────────────────────────────
+    const userId = await destroySession(rt, event)
+    if (userId) {
+      await rt.store.logEvent({
+        kind: 'logout',
+        userId,
+        clientId: client?.ok ? client.client.clientId : null,
+        ip: clientIp(event),
+        detail: { rpInitiated: true, hint: hint ? (hintRejected ? 'rejected' : 'verified') : 'none' },
+      })
+    }
+    noStore(event)
+
+    // ── where next ──────────────────────────────────────────────────────
+    if (wanted && client?.ok
+      && postLogoutUriAllowed(wanted, client.client.postLogoutRedirectUris, rt.config.redirectOrigins)) {
+      return sendRedirect(event, postLogoutRedirect(wanted, state), 302)
+    }
+
+    return html(event, rt.ui.signedOutPage({
+      clientName: client?.ok ? client.client.name : undefined,
+    }))
   })
 }
 
@@ -596,6 +780,14 @@ export function googleCallbackHandler(rt: AuthRuntime): EventHandler {
 export interface AuthHandlers {
   authorizationServerMetadata: EventHandler
   protectedResourceMetadata: EventHandler
+  /** /.well-known/openid-configuration, both spellings. */
+  openidConfiguration: EventHandler
+  /** /oauth/jwks.json */
+  jwks: EventHandler
+  /** /oauth/userinfo */
+  userinfo: EventHandler
+  /** /oauth/end_session */
+  endSession: EventHandler
   authorize: EventHandler
   consent: EventHandler
   token: EventHandler
@@ -613,6 +805,10 @@ export function createHandlers(rt: AuthRuntime): AuthHandlers {
   return {
     authorizationServerMetadata: authorizationServerMetadataHandler(rt),
     protectedResourceMetadata: protectedResourceMetadataHandler(rt),
+    openidConfiguration: openidConfigurationHandler(rt),
+    jwks: jwksHandler(rt),
+    userinfo: userinfoHandler(rt),
+    endSession: endSessionHandler(rt),
     authorize: authorizeHandler(rt),
     consent: consentHandler(rt),
     token: tokenHandler(rt),

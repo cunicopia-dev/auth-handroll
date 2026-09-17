@@ -1,10 +1,11 @@
 # handroll
 
-A hand-rolled OAuth 2.1 authorization server and identity layer for a
-single-user app. Password + TOTP, or Continue with Google. PKCE, dynamic
-client registration, client-id metadata documents, refresh rotation with reuse
-detection, and the two discovery documents ChatGPT and Claude read before they
-will talk to you.
+A hand-rolled OAuth 2.1 authorization server, OpenID Provider and identity
+layer for a single-user app. Password + TOTP, or Continue with Google. PKCE,
+dynamic client registration, client-id metadata documents, refresh rotation
+with reuse detection, signed id_tokens with rotating ES256 keys, and the three
+discovery documents ChatGPT, Claude and any OIDC library read before they will
+talk to you.
 
 It was lifted out of a working Nuxt app that ChatGPT and Claude both connect
 to, so the parts that are easy to get wrong are the parts that are already
@@ -26,8 +27,10 @@ finds routes by path:
 ```
 server/auth.ts                                       the wiring (edit this)
 server/routes/oauth/{authorize,consent,login,logout,register,revoke,token,whoami}
+server/routes/oauth/{jwks.json,userinfo,end_session}
 server/routes/oauth/login/google{,/callback}.get.ts
 server/routes/.well-known/oauth-{authorization-server,protected-resource}{,/mcp}.ts
+server/routes/.well-known/openid-configuration{,/mcp}.ts
 migrations/auth.sql
 .env.example
 ```
@@ -126,9 +129,192 @@ thing that starts a connector's discovery. Get it wrong and the client just
 says "connection failed".
 
 It also returns `handlers`, a map of plain h3 `EventHandler`s keyed by route:
-`authorizationServerMetadata`, `protectedResourceMetadata`, `authorize`,
+`authorizationServerMetadata`, `protectedResourceMetadata`,
+`openidConfiguration`, `jwks`, `userinfo`, `endSession`, `authorize`,
 `consent`, `token`, `register`, `revoke`, `loginPage`, `loginSubmit`,
 `logout`, `whoami`, `googleStart`, `googleCallback`.
+
+## Being an OpenID Provider
+
+OAuth answers "may this client do that". OIDC answers "who is this person",
+and it answers in a signed statement the client can read for itself. handroll
+does both from the same flow: ask for the `openid` scope and the token
+response grows an `id_token`; do not ask, and nothing about the human travels
+and the server behaves exactly as it did before.
+
+**What you get.** Three scopes on top of whatever your app defines —
+`openid`, `email`, `profile` — each with a sentence on the consent screen a
+person can actually read. An ES256-signed id_token carrying `iss`, `sub`,
+`aud`, `exp`, `iat`, `auth_time`, `nonce`, `at_hash` and `sid`, plus `email` /
+`email_verified` and `name` / `preferred_username` / `updated_at` when those
+scopes were granted. `sub` is the user id and nothing else: it is stable for
+the life of the account and it is never the email address. A refresh mints a
+fresh id_token saying the same thing about the same session.
+
+**The endpoints.**
+
+| route | what it is |
+| --- | --- |
+| `/.well-known/openid-configuration` | OpenID Provider metadata, and the `/mcp` spelling too |
+| `/oauth/jwks.json` | the public keys, `Cache-Control: public, max-age=300` |
+| `/oauth/userinfo` | `GET`/`POST`, bearer with `openid`, the same claims as the id_token |
+| `/oauth/end_session` | RP-initiated logout |
+
+`/.well-known/oauth-authorization-server` grew `jwks_uri`,
+`userinfo_endpoint` and `end_session_endpoint` at the same time, so the OAuth
+document and the OIDC document never disagree about where anything lives.
+
+**Authorization parameters.** `nonce` (stored on the code, replayed into the
+id_token), `prompt` (`none` / `login` / `consent`), `max_age`, `login_hint`
+(prefills the username field) and `response_mode=query`. `prompt=none` never
+renders a page: it redirects with `login_required` or `consent_required`,
+which is what makes a silent session check in a hidden iframe work.
+`prompt=login` shows the login page even with a live session — and the
+`return_to` it comes back to has `prompt=login` stripped, or the login it
+forced would demand another one forever. `max_age` is the same thing by
+arithmetic: a session older than that is not a session.
+
+**Keys and rotation.** One ES256 key pair, generated on the first request that
+needs one. The private half is a PKCS8 PEM sealed with AES-256-GCM under its
+own HKDF purpose, so a database dump is not a signing oracle.
+
+```bash
+handroll keys list        # kid, alg, created, current / retired
+handroll keys rotate      # new current key; the old one keeps verifying
+```
+
+A rotation is additive. The outgoing key is marked retired and stays in the
+JWKS for 24 hours — longer than an id_token lives — so everything already in
+flight keeps verifying while everything new is signed by the new key. Nothing
+restarts.
+
+**Confidential vs public clients.** Public is still the default and still the
+right answer for ChatGPT, Claude and anything running in a browser: PKCE is
+the credential and no secret exists to leak. A server-side relying party whose
+framework expects a secret can register for one:
+
+```jsonc
+POST /oauth/register
+{
+  "client_name": "my-nuxt-app",
+  "redirect_uris": ["https://app.example/auth/callback"],
+  "post_logout_redirect_uris": ["https://app.example/"],
+  "token_endpoint_auth_method": "client_secret_basic"   // or client_secret_post
+}
+// 201 → { "client_id": "dcr_…", "client_secret": "c4cs_…", "client_secret_expires_at": 0, … }
+```
+
+The secret is in that response and nowhere else; the row keeps sha256 of it.
+From then on the client **must** authenticate at `/oauth/token` and
+`/oauth/revoke` by the method it registered, and a client registered as public
+that turns up with a secret is refused — the only thing that produces that
+request is a confusion worth stopping. Failures are `401 invalid_client`, with
+`WWW-Authenticate: Basic realm="oauth"` when the client tried the header.
+
+**Claims without Google.** `email` and `name` are columns on the user row, set
+from the CLI:
+
+```bash
+handroll user set-email kc kc@example.com
+handroll user set-name kc "Keith"
+```
+
+`email_verified` is only ever `true` for an address a provider vouched for. An
+address you typed in yourself is claimed, and claimed as unverified, because
+that is what it is.
+
+## Sign in with your app: the relying-party recipe
+
+A Nuxt app that wants "Sign in with C4" is an OIDC relying party, and
+`openid-client` is the whole client end. Register once, keep the secret in the
+environment, and the flow is four functions.
+
+```ts
+// server/utils/oidc.ts
+import * as client from 'openid-client'
+
+let config: client.Configuration | null = null
+export async function oidc() {
+  if (!config) {
+    config = await client.discovery(
+      new URL(process.env.OIDC_ISSUER!),       // https://your-handroll-host
+      process.env.OIDC_CLIENT_ID!,
+      { client_secret: process.env.OIDC_CLIENT_SECRET! },
+      client.ClientSecretBasic(process.env.OIDC_CLIENT_SECRET!),
+    )
+  }
+  return config
+}
+```
+
+```ts
+// server/routes/auth/login.get.ts — start
+export default defineEventHandler(async (event) => {
+  const config = await oidc()
+  const verifier = client.randomPKCECodeVerifier()
+  const state = client.randomState()
+  const nonce = client.randomNonce()
+
+  // PKCE verifier, state and nonce have to survive the round trip and must
+  // not be readable by the page. A short-lived httpOnly cookie is enough.
+  setCookie(event, 'oidc', seal({ verifier, state, nonce }), {
+    httpOnly: true, sameSite: 'lax', maxAge: 600, path: '/auth',
+  })
+
+  return sendRedirect(event, client.buildAuthorizationUrl(config, {
+    redirect_uri: `${process.env.PUBLIC_ORIGIN}/auth/callback`,
+    scope: 'openid email profile',
+    code_challenge: await client.calculatePKCECodeChallenge(verifier),
+    code_challenge_method: 'S256',
+    state,
+    nonce,
+  }).href, 302)
+})
+```
+
+```ts
+// server/routes/auth/callback.get.ts — finish
+export default defineEventHandler(async (event) => {
+  const config = await oidc()
+  const flow = open(getCookie(event, 'oidc'))          // and delete it: single use
+  deleteCookie(event, 'oidc', { path: '/auth' })
+  if (!flow) throw createError({ statusCode: 400, statusMessage: 'sign-in expired' })
+
+  // This one call checks the signature against the JWKS, then iss, aud, exp,
+  // nonce and at_hash. Nothing below runs on an unverified claim.
+  const tokens = await client.authorizationCodeGrant(config, getRequestURL(event), {
+    pkceCodeVerifier: flow.verifier,
+    expectedState: flow.state,
+    expectedNonce: flow.nonce,
+    idTokenExpected: true,
+  })
+
+  const claims = tokens.claims()!
+  // `sub` is the account. Never key your users table on the email — it can
+  // change, and the provider says so in the same breath.
+  await upsertUser({ sub: claims.sub, email: claims.email, name: claims.name })
+  await startSession(event, claims.sub, { refreshToken: tokens.refresh_token })
+
+  return sendRedirect(event, '/', 302)
+})
+```
+
+Logging out is `client.buildEndSessionUrl(config, { id_token_hint, post_logout_redirect_uri, state })`
+— and the `post_logout_redirect_uri` has to be one you registered, or the
+browser lands on the provider's "signed out" page instead of coming home.
+`client.fetchUserInfo(config, accessToken, claims.sub)` re-reads the claims
+later; `client.refreshTokenGrant(config, refreshToken)` gets a new access
+token and a new id_token.
+
+Three things that are easy to get wrong and silent when you do: the verifier,
+state and nonce must be per-request and server-side (a hidden form field is
+not a defence); the callback must delete that cookie whatever happens, because
+a replayable flow cookie is a replayable login; and `sub`, not `email`, is the
+identity.
+
+Prove it end to end with `npx handroll-conform --issuer … --oidc`, which runs
+this exact recipe against your server with `openid-client` holding the client
+end.
 
 ## The theme
 
@@ -173,12 +359,25 @@ or, with database access, let it make and delete its own throwaway account:
 npx handroll-conform --issuer http://127.0.0.1:3009 --create-user
 ```
 
-94 checks: discovery in all four well-known spellings, CORS preflight, dynamic
-registration and an off-allowlist refusal, login with a TOTP code, an unknown
-scope, a forged redirect_uri, consent, code exchange, code replay burning the
-token family, refresh rotation, refresh reuse burning the family, revocation,
-three PKCE failures, the bearer rejection shape, and the 401 challenge on the
-resource itself. `--google-base` adds the federated start route.
+The OAuth section is 94 checks: discovery in all four well-known spellings,
+CORS preflight, dynamic registration and an off-allowlist refusal, login with
+a TOTP code, an unknown scope, a forged redirect_uri, consent, code exchange,
+code replay burning the token family, refresh rotation, refresh reuse burning
+the family, revocation, three PKCE failures, the bearer rejection shape, and
+the 401 challenge on the resource itself. `--google-base` adds the federated
+start route.
+
+The OIDC section runs automatically when discovery advertises `openid`
+(`--oidc` forces it, `--no-oidc` skips it). It registers itself as a
+confidential relying party and then uses **openid-client** as the client — so
+the id_token is validated by a library that has never seen this codebase:
+discovery, PKCE, nonce, the callback, the token exchange, claim-by-claim
+assertions, userinfo agreeing with the id_token, a refresh minting a fresh
+one, `prompt=none` / `prompt=consent` / `prompt=login`, `max_age` forcing a
+re-login, `end_session` with an `id_token_hint`, a key rotation after which
+new tokens use the new key and old tokens still verify, and the four ways
+client authentication can be wrong. It signs in several times, and a TOTP step
+is single use, so it waits for the clock: budget two or three minutes.
 
 ```ts
 import { runConformance } from 'handroll/conformance'
@@ -190,9 +389,13 @@ const { checks, passed } = await runConformance({ issuer, resource, createUser: 
 ```
 handroll user create <username>          make the account, print the TOTP QR
 handroll user set-password <username>    change it, revoke live sessions
+handroll user set-email <username> <e>   the address the id_token's email claim carries
+handroll user set-name <username> <n>    the name the id_token's name claim carries
 handroll user reset-totp <username>      new authenticator secret
 handroll user disable <username>         disable, revoke sessions and tokens
 handroll user delete <username>          remove the account and its login history
+handroll keys list                       the id_token signing keys and their state
+handroll keys rotate                     new signing key; the old one verifies for 24h
 handroll migrate                         apply the schema (idempotent)
 handroll scaffold                        write the route files and wiring
 ```
@@ -207,7 +410,10 @@ enrolment prints a scannable QR when `qrencode` is installed.
   accepted, now show me the 2FA box" state to attack, and a wrong password and
   a wrong code are indistinguishable from outside. Five failures per username
   or IP in 15 minutes locks the door for the rest of the window.
-- Public clients only. PKCE S256 is mandatory; no client secret is ever issued.
+- PKCE S256 is mandatory for everybody. Public clients are the default and
+  need no secret; a client that asks to be confidential gets one at
+  registration, in that response and nowhere else, and has to present it from
+  then on.
 - The database stores sha256 of every session token, code and access/refresh
   token. The plaintext lives in exactly one HTTP response.
 - Replaying an authorization code or a rotated refresh token revokes the whole
@@ -223,13 +429,17 @@ enrolment prints a scannable QR when `qrencode` is installed.
 - **Not multi-tenant.** One human, one account, one consent table. The Google
   auto-link rule is literally "if there is exactly one non-disabled user, it is
   them". Adding tenants is not a config change.
-- **No JWTs, by design.** Access tokens are opaque random strings; validating
-  one is a database lookup. That is what makes revocation instant and reuse
-  detection possible. If you need stateless validation across a fleet, you want
-  a different thing.
-- **Not an OIDC provider.** It speaks OAuth 2.1 to clients: no `id_token`, no
-  UserInfo endpoint, no `openid` scope. It is an OIDC *client* of Google for
-  one step of login, which is the opposite direction.
+- **No JWT access tokens, by design.** The id_token is a signed JWT because it
+  is meant to be read. Access tokens are not: they are opaque random strings
+  and validating one is a database lookup. That is what makes revocation
+  instant and reuse detection possible, and nothing here ever accepts an
+  id_token as authorization. If you need stateless validation across a fleet,
+  you want a different thing.
+- **An OpenID Provider, but a one-person one.** There is one `sub`, because
+  there is one account. No `acr`/`amr`, no request objects, no `claims`
+  parameter, no front- or back-channel logout, no pairwise subjects, no
+  refresh of the id_token outside the two grants. Discovery says `false` to
+  every one of those rather than accepting a parameter it then ignores.
 - **No admin UI, no password reset email, no account recovery.** The CLI and a
   database are the admin surface. Lose the TOTP secret and you run
   `handroll user reset-totp`.

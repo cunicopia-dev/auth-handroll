@@ -23,6 +23,10 @@ export interface ResolvedClient {
   name: string
   redirectUris: string[]
   tokenEndpointAuthMethod: string
+  /** sha256 of the issued secret, or null for a public client. */
+  clientSecretHash: string | null
+  /** Where RP-initiated logout may send the browser afterwards. */
+  postLogoutRedirectUris: string[]
 }
 
 export type ResolveResult =
@@ -54,6 +58,8 @@ export async function resolveClient(rt: AuthRuntime, clientId: string): Promise<
         name: cached.name || cached.clientId,
         redirectUris: cached.redirectUris,
         tokenEndpointAuthMethod: cached.tokenEndpointAuthMethod,
+        clientSecretHash: cached.clientSecretHash,
+        postLogoutRedirectUris: cached.postLogoutRedirectUris,
       },
     }
   }
@@ -72,7 +78,11 @@ export async function resolveClient(rt: AuthRuntime, clientId: string): Promise<
         kind: 'cimd',
         name: cached.name || new URL(id).hostname,
         redirectUris: cached.redirectUris,
-        tokenEndpointAuthMethod: cached.tokenEndpointAuthMethod,
+        // A CIMD client is public by definition: there is no registration call
+        // in which a secret could have been handed over.
+        tokenEndpointAuthMethod: 'none',
+        clientSecretHash: null,
+        postLogoutRedirectUris: cached.postLogoutRedirectUris,
       },
     }
   }
@@ -90,7 +100,9 @@ export async function resolveClient(rt: AuthRuntime, clientId: string): Promise<
           kind: 'cimd',
           name: cached.name || new URL(id).hostname,
           redirectUris: cached.redirectUris,
-          tokenEndpointAuthMethod: cached.tokenEndpointAuthMethod,
+          tokenEndpointAuthMethod: 'none',
+          clientSecretHash: null,
+          postLogoutRedirectUris: cached.postLogoutRedirectUris,
         },
       }
     }
@@ -127,6 +139,8 @@ export async function resolveClient(rt: AuthRuntime, clientId: string): Promise<
       name: valid.metadata.name,
       redirectUris: valid.metadata.redirectUris,
       tokenEndpointAuthMethod: 'none',
+      clientSecretHash: null,
+      postLogoutRedirectUris: [],
     },
   }
 }

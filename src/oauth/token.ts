@@ -12,10 +12,13 @@
  * The honest client loses its session and reconnects. The thief gets nothing
  * and we get a `refresh_reuse_detected` row saying so.
  */
-import { scopeNames } from '../config.js'
+import { OIDC_SCOPE, scopeNames } from '../config.js'
+import { issueIdToken } from '../oidc/idtoken.js'
 import type { AuthRuntime } from '../runtime.js'
 import { ACCESS_PREFIX, REFRESH_PREFIX, familyIdForCode, hashToken, mintSecret, verifyPkceS256 } from '../tokens.js'
+import { checkClientAuth, isConfidentialMethod, readClientAuth } from './clientauth.js'
 import { resolveClient } from './clients.js'
+import type { ResolvedClient } from './clients.js'
 import { formatScope } from './scopes.js'
 
 export interface TokenSuccess {
@@ -24,14 +27,43 @@ export interface TokenSuccess {
   expires_in: number
   refresh_token: string
   scope: string
+  /** Present exactly when `openid` is among the granted scopes. */
+  id_token?: string
+}
+
+export interface TokenFailure {
+  ok: false
+  status: number
+  error: string
+  description: string
+  /** Answer with `WWW-Authenticate: Basic realm="oauth"` (RFC 6749 §5.2). */
+  challenge?: boolean
 }
 
 export type TokenResult =
   | { ok: true, body: TokenSuccess }
-  | { ok: false, status: number, error: string, description: string }
+  | TokenFailure
 
 const bad = (status: number, error: string, description: string): TokenResult =>
   ({ ok: false, status, error, description })
+
+/**
+ * Prove the caller is the client it says it is, for whatever that client
+ * registered as. A public client passes by presenting nothing; PKCE is its
+ * credential and is checked separately.
+ */
+function authenticateClient(client: ResolvedClient, body: Record<string, string>, authorization: string | null): TokenFailure | null {
+  const attempt = readClientAuth(authorization, body)
+  const check = checkClientAuth(client, attempt)
+  if (check.ok) return null
+  return {
+    ok: false,
+    status: check.status,
+    error: check.error,
+    description: check.description,
+    challenge: check.challenge,
+  }
+}
 
 async function issuePair(rt: AuthRuntime, opts: {
   userId: string
@@ -40,6 +72,11 @@ async function issuePair(rt: AuthRuntime, opts: {
   resource: string | null
   familyId: string
   parentId: string | null
+  /** Carried down from the code so a refreshed id_token says the same thing. */
+  authTime: Date | null
+  sid: string | null
+  /** Only ever set on the authorization_code grant; a refresh has no nonce. */
+  nonce?: string | null
 }): Promise<TokenSuccess> {
   const cfg = rt.config
   const store = rt.store
@@ -57,6 +94,8 @@ async function issuePair(rt: AuthRuntime, opts: {
     resource: opts.resource,
     familyId: opts.familyId,
     parentId: opts.parentId,
+    authTime: opts.authTime,
+    sid: opts.sid,
     expiresAt: new Date(now + cfg.lifetimes.accessMs),
   })
   await store.insertToken({
@@ -68,31 +107,67 @@ async function issuePair(rt: AuthRuntime, opts: {
     resource: opts.resource,
     familyId: opts.familyId,
     parentId: opts.parentId,
+    authTime: opts.authTime,
+    sid: opts.sid,
     expiresAt: new Date(now + cfg.lifetimes.refreshMs),
   })
 
-  return {
+  const out: TokenSuccess = {
     access_token: access,
     token_type: 'Bearer',
     expires_in: Math.floor(cfg.lifetimes.accessMs / 1000),
     refresh_token: refresh,
     scope: formatScope(opts.scopes),
   }
+
+  // `openid` in the grant is the entire trigger. Without it this is an OAuth
+  // response and nothing about the human travels.
+  if (opts.scopes.includes(OIDC_SCOPE)) {
+    const user = await store.getUserById(opts.userId)
+    if (user) {
+      out.id_token = await issueIdToken(rt, {
+        user,
+        audience: opts.clientId,
+        scopes: opts.scopes,
+        nonce: opts.nonce ?? null,
+        authTime: opts.authTime,
+        sid: opts.sid,
+        accessToken: access,
+      })
+    }
+  }
+
+  return out
 }
 
-export async function handleTokenRequest(rt: AuthRuntime, body: Record<string, string>, ip: string | null): Promise<TokenResult> {
+export async function handleTokenRequest(
+  rt: AuthRuntime,
+  body: Record<string, string>,
+  ip: string | null,
+  authorization: string | null = null,
+): Promise<TokenResult> {
   const grantType = String(body.grant_type ?? '')
-  if (grantType === 'authorization_code') return authorizationCodeGrant(rt, body, ip)
-  if (grantType === 'refresh_token') return refreshTokenGrant(rt, body, ip)
+  if (grantType === 'authorization_code') return authorizationCodeGrant(rt, body, ip, authorization)
+  if (grantType === 'refresh_token') return refreshTokenGrant(rt, body, ip, authorization)
   if (!grantType) return bad(400, 'invalid_request', 'grant_type is required')
   return bad(400, 'unsupported_grant_type', `unsupported grant_type: ${grantType}`)
 }
 
-async function authorizationCodeGrant(rt: AuthRuntime, body: Record<string, string>, ip: string | null): Promise<TokenResult> {
+/** The client id, wherever the request chose to put it. */
+function requestedClientId(body: Record<string, string>, authorization: string | null): string {
+  return readClientAuth(authorization, body).clientId
+}
+
+async function authorizationCodeGrant(
+  rt: AuthRuntime,
+  body: Record<string, string>,
+  ip: string | null,
+  authorization: string | null,
+): Promise<TokenResult> {
   const cfg = rt.config
   const store = rt.store
 
-  const clientId = String(body.client_id ?? '').trim()
+  const clientId = requestedClientId(body, authorization)
   const code = String(body.code ?? '')
   const redirectUri = String(body.redirect_uri ?? '')
   const verifier = String(body.code_verifier ?? '')
@@ -103,6 +178,11 @@ async function authorizationCodeGrant(rt: AuthRuntime, body: Record<string, stri
 
   const client = await resolveClient(rt, clientId)
   if (!client.ok) return bad(401, 'invalid_client', client.error)
+  const denied = authenticateClient(client.client, body, authorization)
+  if (denied) {
+    await store.logEvent({ kind: 'client_auth_failed', clientId, ip, detail: { grant: 'authorization_code', reason: denied.description } })
+    return denied
+  }
 
   const codeHash = hashToken(code)
   const row = await store.consumeCode(codeHash)
@@ -147,6 +227,9 @@ async function authorizationCodeGrant(rt: AuthRuntime, body: Record<string, stri
     resource: row.resource ?? cfg.resource,
     familyId: familyIdForCode(codeHash),
     parentId: null,
+    authTime: row.authTime,
+    sid: row.sid,
+    nonce: row.nonce,
   })
 
   await store.logEvent({
@@ -159,13 +242,26 @@ async function authorizationCodeGrant(rt: AuthRuntime, body: Record<string, stri
   return { ok: true, body: out }
 }
 
-async function refreshTokenGrant(rt: AuthRuntime, body: Record<string, string>, ip: string | null): Promise<TokenResult> {
+async function refreshTokenGrant(
+  rt: AuthRuntime,
+  body: Record<string, string>,
+  ip: string | null,
+  authorization: string | null,
+): Promise<TokenResult> {
   const store = rt.store
-  const clientId = String(body.client_id ?? '').trim()
+  const clientId = requestedClientId(body, authorization)
   const presented = String(body.refresh_token ?? '')
 
   if (!clientId) return bad(400, 'invalid_request', 'client_id is required')
   if (!presented) return bad(400, 'invalid_request', 'refresh_token is required')
+
+  const client = await resolveClient(rt, clientId)
+  if (!client.ok) return bad(401, 'invalid_client', client.error)
+  const denied = authenticateClient(client.client, body, authorization)
+  if (denied) {
+    await store.logEvent({ kind: 'client_auth_failed', clientId, ip, detail: { grant: 'refresh_token', reason: denied.description } })
+    return denied
+  }
 
   const token = await store.getTokenByHash(hashToken(presented))
   if (!token || token.kind !== 'refresh') return bad(400, 'invalid_grant', 'refresh token is invalid')
@@ -221,6 +317,11 @@ async function refreshTokenGrant(rt: AuthRuntime, body: Record<string, string>, 
     resource: token.resource,
     familyId: token.familyId,
     parentId: token.id,
+    // Same session, same authentication instant. A new nonce would be a lie:
+    // this exchange had no authorization request to carry one.
+    authTime: token.authTime,
+    sid: token.sid,
+    nonce: null,
   })
 
   await store.logEvent({
@@ -233,16 +334,56 @@ async function refreshTokenGrant(rt: AuthRuntime, body: Record<string, string>, 
   return { ok: true, body: out }
 }
 
+export type RevokeResult =
+  | { ok: true }
+  | { ok: false, status: number, error: string, description: string, challenge?: boolean }
+
 /**
- * RFC 7009. Always 200, even for a token we have never seen — telling a
- * caller whether a token existed is an oracle.
+ * RFC 7009. Always 200, even for a token we have never seen — telling a caller
+ * whether a token existed is an oracle.
+ *
+ * The one thing that is not 200 is a confidential client failing to
+ * authenticate. That is a statement about the caller, not about the token, so
+ * it leaks nothing and RFC 7009 §2.1 requires it.
  */
-export async function handleRevoke(rt: AuthRuntime, body: Record<string, string>, ip: string | null): Promise<void> {
-  const presented = String(body.token ?? '')
-  if (!presented) return
+export async function handleRevoke(
+  rt: AuthRuntime,
+  body: Record<string, string>,
+  ip: string | null,
+  authorization: string | null = null,
+): Promise<RevokeResult> {
   const store = rt.store
+  const presented = String(body.token ?? '')
+  const claimed = requestedClientId(body, authorization)
+
+  if (claimed) {
+    const client = await resolveClient(rt, claimed)
+    if (!client.ok) return { ok: false, status: 401, error: 'invalid_client', description: client.error }
+    const denied = authenticateClient(client.client, body, authorization)
+    if (denied) {
+      await store.logEvent({ kind: 'client_auth_failed', clientId: claimed, ip, detail: { endpoint: 'revoke', reason: denied.description } })
+      return { ok: false, status: denied.status, error: denied.error, description: denied.description, challenge: denied.challenge }
+    }
+  }
+
+  if (!presented) return { ok: true }
   const token = await store.getTokenByHash(hashToken(presented))
-  if (!token) return
+  if (!token) return { ok: true }
+
+  if (!claimed) {
+    // No client id anywhere in the request. A confidential client still has to
+    // prove itself, so take the owner from the token and demand it.
+    const owner = await resolveClient(rt, token.clientId)
+    if (owner.ok && isConfidentialMethod(owner.client.tokenEndpointAuthMethod)) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'invalid_client',
+        description: 'client authentication is required to revoke this token',
+        challenge: owner.client.tokenEndpointAuthMethod === 'client_secret_basic',
+      }
+    }
+  }
 
   if (token.kind === 'refresh') {
     const n = await store.revokeFamily(token.familyId)
@@ -253,7 +394,7 @@ export async function handleRevoke(rt: AuthRuntime, body: Record<string, string>
       ip,
       detail: { kind: 'refresh', familyId: token.familyId, revokedTokens: n },
     })
-    return
+    return { ok: true }
   }
 
   await store.revokeToken(token.id)
@@ -264,4 +405,5 @@ export async function handleRevoke(rt: AuthRuntime, body: Record<string, string>
     ip,
     detail: { kind: 'access', tokenId: token.id },
   })
+  return { ok: true }
 }

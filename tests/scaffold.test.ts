@@ -23,10 +23,15 @@ const EXPECTED = [
   'server/routes/oauth/revoke.ts',
   'server/routes/oauth/token.ts',
   'server/routes/oauth/whoami.get.ts',
+  'server/routes/oauth/jwks.json.get.ts',
+  'server/routes/oauth/userinfo.ts',
+  'server/routes/oauth/end_session.ts',
   'server/routes/.well-known/oauth-authorization-server.ts',
   'server/routes/.well-known/oauth-authorization-server/mcp.ts',
   'server/routes/.well-known/oauth-protected-resource.ts',
   'server/routes/.well-known/oauth-protected-resource/mcp.ts',
+  'server/routes/.well-known/openid-configuration.ts',
+  'server/routes/.well-known/openid-configuration/mcp.ts',
   'migrations/auth.sql',
   '.env.example',
   'server/routes/oauth/login/google.get.ts',
@@ -61,9 +66,10 @@ describe('scaffold', () => {
       'authorize', 'consent', 'token', 'register', 'revoke', 'loginPage', 'loginSubmit',
       'logout', 'whoami', 'googleStart', 'googleCallback',
       'authorizationServerMetadata', 'protectedResourceMetadata',
+      'openidConfiguration', 'jwks', 'userinfo', 'endSession',
     ])
     const routes = EXPECTED.filter(f => f.includes('/routes/'))
-    assert.equal(routes.length, 15)
+    assert.equal(routes.length, 20)
 
     for (const rel of routes) {
       const body = readFileSync(join(dir, rel), 'utf8')
@@ -100,6 +106,12 @@ describe('scaffold', () => {
     const creates = sql.match(/^CREATE (TABLE|INDEX|SCHEMA|EXTENSION)/gm) ?? []
     const conditional = sql.match(/^CREATE (TABLE|INDEX|SCHEMA|EXTENSION) IF NOT EXISTS/gm) ?? []
     assert.equal(creates.length, conditional.length)
+    // Same for the OIDC columns bolted onto the original tables.
+    const alters = sql.match(/^ALTER TABLE \S+ ADD COLUMN/gm) ?? []
+    const conditionalAlters = sql.match(/^ALTER TABLE \S+ ADD COLUMN IF NOT EXISTS/gm) ?? []
+    assert.ok(alters.length > 0)
+    assert.equal(alters.length, conditionalAlters.length)
+    assert.match(sql, /CREATE TABLE IF NOT EXISTS auth\.signing_keys/)
   })
 
   test('.env.example names every required variable', () => {

@@ -158,3 +158,43 @@ CREATE TABLE IF NOT EXISTS auth.federated_identities (
   PRIMARY KEY (provider, subject)
 );
 CREATE INDEX IF NOT EXISTS federated_identities_user_idx ON auth.federated_identities (user_id);
+
+-- ── OpenID Connect ────────────────────────────────────────────────────
+
+-- The keys that sign id_tokens. One row is `is_current` and signs; the rest
+-- stay published in the JWKS until 24h after they were retired, so tokens
+-- minted just before a rotation still verify.
+--
+-- private_enc is the PKCS8 PEM sealed with AES-256-GCM under an HKDF purpose
+-- of its own, so a database leak is not a signing oracle.
+CREATE TABLE IF NOT EXISTS auth.signing_keys (
+  kid         text PRIMARY KEY,
+  alg         text NOT NULL,
+  public_jwk  jsonb NOT NULL DEFAULT '{}'::jsonb,
+  private_enc text NOT NULL,
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  retired_at  timestamptz,
+  is_current  boolean NOT NULL DEFAULT false
+);
+CREATE INDEX IF NOT EXISTS signing_keys_current_idx ON auth.signing_keys (is_current) WHERE is_current;
+
+-- Claims the id_token can carry without Google in the picture. Both nullable:
+-- an account with neither still gets a working `openid` login, it just has no
+-- email or name to hand over.
+ALTER TABLE auth.users ADD COLUMN IF NOT EXISTS email text;
+ALTER TABLE auth.users ADD COLUMN IF NOT EXISTS name  text;
+
+-- Confidential clients. Only the sha256 of the secret is ever stored, and a
+-- client with no hash is a public client: PKCE is the whole credential.
+ALTER TABLE auth.oauth_clients ADD COLUMN IF NOT EXISTS client_secret_hash        text;
+ALTER TABLE auth.oauth_clients ADD COLUMN IF NOT EXISTS post_logout_redirect_uris jsonb NOT NULL DEFAULT '[]'::jsonb;
+
+-- What the id_token needs and the access token cannot carry: the nonce the RP
+-- chose, when the human actually authenticated, and which browser session did
+-- it. They ride the code to the token endpoint and then the token family, so a
+-- refresh can mint an id_token that says the same thing.
+ALTER TABLE auth.oauth_codes  ADD COLUMN IF NOT EXISTS nonce     text;
+ALTER TABLE auth.oauth_codes  ADD COLUMN IF NOT EXISTS auth_time timestamptz;
+ALTER TABLE auth.oauth_codes  ADD COLUMN IF NOT EXISTS sid       text;
+ALTER TABLE auth.oauth_tokens ADD COLUMN IF NOT EXISTS auth_time timestamptz;
+ALTER TABLE auth.oauth_tokens ADD COLUMN IF NOT EXISTS sid       text;

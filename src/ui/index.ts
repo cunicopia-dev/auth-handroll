@@ -1,7 +1,8 @@
 /**
- * The three pages the authorization server renders: login, consent, and a
- * terminal error page for the cases where redirecting would mean handing an
- * attacker-supplied URL the outcome.
+ * The four pages the authorization server renders: login, consent, a terminal
+ * error page for the cases where redirecting would mean handing an
+ * attacker-supplied URL the outcome, and the "signed out" page an RP-initiated
+ * logout lands on when it has nowhere registered to send the browser.
  *
  * Server-rendered strings, inline CSS, no framework and no network fonts.
  * They have to work in whatever embedded webview ChatGPT or Claude opens, and
@@ -98,6 +99,7 @@ export interface UiTheme {
     signIn?: Partial<Band>
     authorize?: Partial<Band>
     error?: Partial<Band>
+    signedOut?: Partial<Band>
   }
 }
 
@@ -116,6 +118,7 @@ export interface LoginPageOptions {
   returnTo?: string
   csrf: string
   error?: string
+  /** Prefills the username field. From a re-render, or from OIDC `login_hint`. */
   username?: string
   /** Shown when the login is standing in front of an authorize request. */
   clientName?: string
@@ -135,10 +138,19 @@ export interface ConsentPageOptions {
   scopeFallback?: Record<string, string>
 }
 
+export interface SignedOutPageOptions {
+  /** The client that asked for the logout, when one identified itself. */
+  clientName?: string
+  /** Where the human can sign back in. Default /oauth/login. */
+  signInHref?: string
+}
+
 export interface Ui {
   loginPage(opts: LoginPageOptions): string
   consentPage(opts: ConsentPageOptions): string
   errorPage(title: string, message: string, detail?: string): string
+  /** End of an RP-initiated logout with no registered place to send the browser. */
+  signedOutPage(opts?: SignedOutPageOptions): string
   theme: ResolvedTheme
 }
 
@@ -149,7 +161,19 @@ export interface ResolvedTheme {
   palette: UiPalette
   links: { privacy: string, terms: string }
   scopeCopy: Record<string, string>
-  copy: { signIn: Band, authorize: Band, error: Band }
+  copy: { signIn: Band, authorize: Band, error: Band, signedOut: Band }
+}
+
+/**
+ * The sentences a human reads for the three OIDC scopes. They are here rather
+ * than only on the scope definitions so that every app gets plain English for
+ * `openid` without having to write it — "openid" on a consent screen means
+ * nothing to the person being asked. A theme's `scopeCopy` still wins.
+ */
+export const DEFAULT_SCOPE_COPY: Record<string, string> = {
+  openid: 'Confirm who you are (a stable user id)',
+  email: 'See your email address',
+  profile: 'See your name and username',
 }
 
 const EYE = '<svg class="i-eye" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.4 12S6.2 5.8 12 5.8 21.6 12 21.6 12 17.8 18.2 12 18.2 2.4 12 2.4 12Z"/><circle cx="12" cy="12" r="3.1"/></svg>'
@@ -321,16 +345,17 @@ function css(p: UiPalette): string {
   .hint { margin: 6px 0 0; font-size: 12px; color: var(--muted); }
 
   .row { display: flex; gap: 10px; margin-top: 20px; }
-  button.act {
+  .act {
     flex: 1; min-height: 46px; padding: 12px 16px; border-radius: 4px; cursor: pointer;
     border: 1px solid var(--line-2); background: var(--surface); color: var(--text);
     font: 500 15px/1.2 var(--sans);
+    display: flex; align-items: center; justify-content: center; text-decoration: none;
   }
-  button.act:hover { border-color: #3C3C44; background: #232329; }
-  button.primary {
+  .act:hover { border-color: #3C3C44; background: #232329; }
+  .primary {
     background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600;
   }
-  button.primary:hover { background: ${p.accentHover}; border-color: ${p.accentHover}; }
+  .primary:hover { background: ${p.accentHover}; border-color: ${p.accentHover}; }
 
   /* ---- consent ------------------------------------------------------ */
   .scopes { list-style: none; padding: 0; margin: 4px 0 0; }
@@ -369,7 +394,7 @@ function css(p: UiPalette): string {
     main { max-width: 400px; }
   }
   @media (prefers-reduced-motion: no-preference) {
-    .provider, button.act, .foot a, .reveal { transition: background-color .15s, border-color .15s, color .15s; }
+    .provider, .act, .foot a, .reveal { transition: background-color .15s, border-color .15s, color .15s; }
   }
 `
 }
@@ -383,7 +408,7 @@ function resolveTheme(theme: UiTheme): ResolvedTheme {
     tagline: theme.tagline ?? '',
     palette: { ...DEFAULT_PALETTE, ...(theme.palette ?? {}) },
     links: { privacy: theme.links?.privacy ?? '', terms: theme.links?.terms ?? '' },
-    scopeCopy: { ...(theme.scopeCopy ?? {}) },
+    scopeCopy: { ...DEFAULT_SCOPE_COPY, ...(theme.scopeCopy ?? {}) },
     copy: {
       signIn: {
         kicker: 'Sign in',
@@ -402,6 +427,12 @@ function resolveTheme(theme: UiTheme): ResolvedTheme {
         title: 'That request stopped here.',
         lede: 'Nothing was authorized and nothing was sent back to the app. Close this window and start again.',
         ...(theme.copy?.error ?? {}),
+      },
+      signedOut: {
+        kicker: 'Signed out',
+        title: 'That session is over.',
+        lede: 'The session was ended here as well as in the app that asked. Sign in again whenever you need to.',
+        ...(theme.copy?.signedOut ?? {}),
       },
     },
   }
@@ -570,7 +601,22 @@ export function createUi(theme: UiTheme): Ui {
     ${detail ? `<div class="meta"><b>Detail</b>${escapeHtml(detail)}</div>` : ''}`)
   }
 
-  return { loginPage, consentPage, errorPage, theme: t }
+  function signedOutPage(opts: SignedOutPageOptions = {}): string {
+    const href = opts.signInHref ?? '/oauth/login'
+    const sub = opts.clientName
+      ? `<b>${escapeHtml(opts.clientName)}</b> signed you out of ${escapeHtml(t.brand)}.`
+      : `You are signed out of ${escapeHtml(t.brand)}.`
+    return page(`Signed out — ${t.brand}`, t.copy.signedOut, `
+    <div class="head">
+      <h1>Signed out</h1>
+      <p class="sub">${sub}</p>
+    </div>
+    <p class="hint">Your session here has been ended. Anything already issued to a
+       connected app keeps working until it expires or you revoke it.</p>
+    <div class="row"><a class="act primary" href="${escapeHtml(href)}">Sign in again</a></div>`)
+  }
+
+  return { loginPage, consentPage, errorPage, signedOutPage, theme: t }
 }
 
 /** What you get if you never call createUi(). */

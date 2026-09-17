@@ -104,6 +104,23 @@ export const DEFAULT_SCOPES: ScopeDef[] = [
   { name: 'write', description: 'Create and change data on your behalf.' },
 ]
 
+/**
+ * The three OpenID Connect scopes. They exist alongside whatever resource
+ * scopes the app defines and are never in the default grant: `openid` is only
+ * granted when a client asks for it, which is what keeps every existing OAuth
+ * client from suddenly receiving an id_token.
+ *
+ * The descriptions are the sentence a human reads on the consent screen. A
+ * theme's `scopeCopy` overrides them.
+ */
+export const OIDC_SCOPES: ScopeDef[] = [
+  { name: 'openid', description: 'Confirm who you are (a stable user id)' },
+  { name: 'email', description: 'See your email address' },
+  { name: 'profile', description: 'See your name and username' },
+]
+
+export const OIDC_SCOPE = 'openid'
+
 /** Names of the environment variables the "not configured" 500 points at. */
 export interface ConfigHint {
   issuer: string
@@ -241,17 +258,23 @@ export function resolveConfig(options: AuthConfigOptions): AuthConfig {
   return cfg
 }
 
+/** Resource scopes plus the OIDC three, in that order. */
+export function allScopes(cfg: AuthConfig): ScopeDef[] {
+  const names = new Set(cfg.scopes.map(s => s.name))
+  return [...cfg.scopes, ...OIDC_SCOPES.filter(s => !names.has(s.name))]
+}
+
 export function scopeNames(cfg: AuthConfig): string[] {
-  return cfg.scopes.map(s => s.name)
+  return allScopes(cfg).map(s => s.name)
 }
 
 export function scopeDescription(cfg: AuthConfig, name: string): string {
-  return cfg.scopes.find(s => s.name === name)?.description ?? name
+  return allScopes(cfg).find(s => s.name === name)?.description ?? name
 }
 
 /** Machine-facing scope descriptions, keyed by name. Handed to the UI as a fallback. */
 export function scopeDescriptions(cfg: AuthConfig): Record<string, string> {
   const out: Record<string, string> = {}
-  for (const s of cfg.scopes) out[s.name] = s.description
+  for (const s of allScopes(cfg)) out[s.name] = s.description
   return out
 }
