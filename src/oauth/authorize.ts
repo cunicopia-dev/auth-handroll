@@ -9,12 +9,14 @@
  * that point an error page is the only safe answer, because redirecting is
  * how you turn an authorization server into an open redirector.
  */
-import { scopeNames } from '../config.js'
+import { OIDC_SCOPE, scopeNames } from '../config.js'
 import type { AuthRuntime } from '../runtime.js'
 import type { AuthUser } from '../store/index.js'
 import { CODE_PREFIX, hashToken, mintSecret } from '../tokens.js'
 import { redirectUriMatches, resolveClient } from './clients.js'
 import type { ResolvedClient } from './clients.js'
+import { parseMaxAge, parsePrompt } from './prompt.js'
+import type { PromptValue } from './prompt.js'
 import { parseScope, scopesCover } from './scopes.js'
 
 export interface AuthorizeParams {
@@ -26,6 +28,17 @@ export interface AuthorizeParams {
   codeChallenge: string
   codeChallengeMethod: string
   resource: string
+  // ── OpenID Connect ──────────────────────────────────────────────────
+  /** Replayed verbatim into the id_token; the RP's replay defence. */
+  nonce: string
+  /** Space-delimited none / login / consent. */
+  prompt: string
+  /** Seconds. A session older than this counts as no session. */
+  maxAge: string
+  /** Prefilled into the username field. A hint, never a credential. */
+  loginHint: string
+  /** Only `query` is supported; anything else is a refusal, not a fallback. */
+  responseMode: string
 }
 
 export function readAuthorizeParams(src: Record<string, any>): AuthorizeParams {
@@ -39,6 +52,11 @@ export function readAuthorizeParams(src: Record<string, any>): AuthorizeParams {
     codeChallenge: s('code_challenge'),
     codeChallengeMethod: s('code_challenge_method'),
     resource: s('resource'),
+    nonce: s('nonce'),
+    prompt: s('prompt'),
+    maxAge: s('max_age'),
+    loginHint: s('login_hint'),
+    responseMode: s('response_mode'),
   }
 }
 
@@ -53,6 +71,11 @@ export function authorizeFields(p: AuthorizeParams): Record<string, string> {
     code_challenge: p.codeChallenge,
     code_challenge_method: p.codeChallengeMethod,
     resource: p.resource,
+    nonce: p.nonce,
+    prompt: p.prompt,
+    max_age: p.maxAge,
+    login_hint: p.loginHint,
+    response_mode: p.responseMode,
   }
 }
 
@@ -62,6 +85,12 @@ export type ValidatedAuthorize =
       client: ResolvedClient
       redirectUri: string
       scopes: string[]
+      /** Parsed `prompt`, already known to be a valid combination. */
+      prompt: PromptValue[]
+      /** Parsed `max_age` in seconds, or null. */
+      maxAge: number | null
+      /** True when `openid` was asked for and granted. */
+      oidc: boolean
       params: AuthorizeParams
     }
   /** Unsafe to redirect: show an HTML page instead. */
@@ -114,12 +143,34 @@ export async function validateAuthorize(rt: AuthRuntime, params: AuthorizeParams
     return bounce('invalid_target', `resource must be ${cfg.resource}`)
   }
 
+  // RFC 9207 / OIDC: we only ever answer in the query string. Silently
+  // downgrading a fragment request would send a code somewhere the RP is not
+  // reading, and it would blame us.
+  if (params.responseMode && params.responseMode !== 'query') {
+    return bounce('invalid_request', 'only response_mode=query is supported')
+  }
+
+  const prompt = parsePrompt(params.prompt)
+  if (!prompt.ok) return bounce('invalid_request', prompt.error)
+
+  const maxAge = parseMaxAge(params.maxAge)
+  if (!maxAge.ok) return bounce('invalid_request', maxAge.error)
+
   const scopes = parseScope(params.scope, scopeNames(cfg), cfg.defaultScopes)
   if (!scopes.ok) {
     return bounce('invalid_scope', `unknown scope: ${scopes.unknown}`)
   }
 
-  return { ok: true, client, redirectUri: params.redirectUri, scopes: scopes.scopes, params }
+  return {
+    ok: true,
+    client,
+    redirectUri: params.redirectUri,
+    scopes: scopes.scopes,
+    prompt: prompt.values,
+    maxAge: maxAge.maxAge,
+    oidc: scopes.scopes.includes(OIDC_SCOPE),
+    params,
+  }
 }
 
 /** Has this user already said yes to at least these scopes for this client? */
@@ -140,6 +191,10 @@ export async function issueCode(rt: AuthRuntime, opts: {
   scopes: string[]
   params: AuthorizeParams
   ip: string | null
+  /** When the browser session behind this code was established — the `auth_time` claim. */
+  authTime?: Date | null
+  /** That session's id — the `sid` claim. */
+  sid?: string | null
 }): Promise<string> {
   const cfg = rt.config
   const store = rt.store
@@ -154,6 +209,10 @@ export async function issueCode(rt: AuthRuntime, opts: {
     codeChallenge: opts.params.codeChallenge,
     codeChallengeMethod: 'S256',
     resource: opts.params.resource ? opts.params.resource.replace(/\/+$/, '') : cfg.resource,
+    // The three facts an id_token needs and an access token cannot carry.
+    nonce: opts.params.nonce || null,
+    authTime: opts.authTime ?? null,
+    sid: opts.sid ?? null,
     expiresAt: new Date(Date.now() + cfg.lifetimes.codeMs),
   })
 

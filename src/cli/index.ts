@@ -3,9 +3,13 @@
  *
  *   handroll user create <username>
  *   handroll user set-password <username>
+ *   handroll user set-email <username> <email>
+ *   handroll user set-name <username> <name...>
  *   handroll user reset-totp <username>
  *   handroll user disable <username>
  *   handroll user delete <username>
+ *   handroll keys list
+ *   handroll keys rotate
  *   handroll scaffold [--dir .] [--force] [--no-google]
  *   handroll migrate
  *
@@ -14,12 +18,16 @@
 import { spawnSync } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import process from 'node:process'
+import { resolveConfig } from '../config.js'
+import { jwksDocument, rotateSigningKey } from '../oidc/keys.js'
 import { createPostgresStore } from '../postgres/index.js'
 import type { PostgresStore } from '../postgres/index.js'
 import {
-  createUser, deleteUser, disableUser, findUser, resetTotp, setPassword,
+  createUser, deleteUser, disableUser, findUser, resetTotp, setEmail, setName, setPassword,
 } from '../postgres/admin.js'
 import type { AdminContext } from '../postgres/admin.js'
+import type { AuthRuntime } from '../runtime.js'
+import { defaultUi } from '../ui/index.js'
 import { scaffold } from './scaffold.js'
 
 export const USAGE = `handroll — hand-rolled OAuth 2.1 + identity for a single-user app
@@ -27,9 +35,13 @@ export const USAGE = `handroll — hand-rolled OAuth 2.1 + identity for a single
 usage:
   handroll user create <username>          make the account and print its TOTP enrolment
   handroll user set-password <username>    change the password, revoke live sessions
+  handroll user set-email <username> <e>   the address the id_token's email claim carries
+  handroll user set-name <username> <n>    the name the id_token's name claim carries
   handroll user reset-totp <username>      new authenticator secret
   handroll user disable <username>         disable, revoke sessions and tokens
   handroll user delete <username>          remove the account and its login history
+  handroll keys list                       the id_token signing keys and their state
+  handroll keys rotate                     new signing key; the old one verifies for 24h
   handroll migrate                         apply the auth schema (idempotent)
   handroll scaffold                        write the route files, wiring and .env.example
 
@@ -159,7 +171,7 @@ async function userCommand(args: ParsedArgs, log: (s: string) => void): Promise<
   const username = (args.positional[2] ?? '').trim().toLowerCase()
   const stdinMode = args.flags.has('--password-stdin')
 
-  if (!sub) die('usage: handroll user <create|set-password|reset-totp|disable|delete> <username>')
+  if (!sub) die('usage: handroll user <create|set-password|set-email|set-name|reset-totp|disable|delete> <username>')
   if (!username) die(`usage: handroll user ${sub} <username>`)
 
   const store = openStore(args)
@@ -186,6 +198,24 @@ async function userCommand(args: ParsedArgs, log: (s: string) => void): Promise<
         const password = await promptTwice(stdinMode)
         const { revokedSessions } = await setPassword(ctx, user, password)
         log(`password updated for ${username}; ${revokedSessions} session(s) revoked`)
+        return
+      }
+      case 'set-email': {
+        const user = await findUser(store, username)
+        if (!user) die(`no such user: ${username}`)
+        const email = (args.positional[3] ?? '').trim()
+        if (!email) die(`usage: handroll user set-email ${username} <email>`)
+        await setEmail(store, user, email)
+        log(`email set for ${username}`)
+        return
+      }
+      case 'set-name': {
+        const user = await findUser(store, username)
+        if (!user) die(`no such user: ${username}`)
+        const name = args.positional.slice(3).join(' ').trim()
+        if (!name) die(`usage: handroll user set-name ${username} <name>`)
+        await setName(store, user, name)
+        log(`name set for ${username}`)
         return
       }
       case 'reset-totp': {
@@ -220,6 +250,68 @@ async function userCommand(args: ParsedArgs, log: (s: string) => void): Promise<
   }
 }
 
+/**
+ * A runtime with just enough in it to open and seal a signing key. The issuer
+ * is never read by the key code — a key is not bound to a URL — so a
+ * placeholder is honest here rather than a lie waiting to be believed.
+ */
+function keyRuntime(store: PostgresStore): AuthRuntime {
+  return {
+    config: resolveConfig({
+      issuer: 'https://handroll.invalid',
+      resource: 'https://handroll.invalid/mcp',
+      sessionSecret: sessionSecret(),
+    }),
+    store,
+    ui: defaultUi(),
+  }
+}
+
+async function keysCommand(args: ParsedArgs, log: (s: string) => void): Promise<void> {
+  const sub = args.positional[1] ?? 'list'
+  const store = openStore(args)
+  try {
+    if (sub === 'list') {
+      const rows = await store.listSigningKeys()
+      if (args.flags.has('--json')) {
+        log(JSON.stringify(rows.map(r => ({
+          kid: r.kid,
+          alg: r.alg,
+          created_at: r.createdAt,
+          retired_at: r.retiredAt,
+          is_current: r.isCurrent,
+          public_jwk: r.publicJwk,
+        })), null, 2))
+        return
+      }
+      if (!rows.length) {
+        log('no signing keys yet; the first id_token request makes one')
+        return
+      }
+      for (const r of rows) {
+        const state = r.isCurrent ? 'current' : (r.retiredAt ? `retired ${r.retiredAt.toISOString()}` : 'idle')
+        log(`${r.kid}  ${r.alg}  created ${r.createdAt.toISOString()}  ${state}`)
+      }
+      return
+    }
+
+    if (sub === 'rotate') {
+      const rt = keyRuntime(store)
+      const { created, retired } = await rotateSigningKey(rt)
+      log(`new signing key ${created.kid} (${created.alg}) is current`)
+      for (const kid of retired) log(`  retired ${kid} — still published for 24h so tokens in flight verify`)
+      const jwks = await jwksDocument(rt)
+      log(`jwks now publishes ${jwks.keys.length} key(s)`)
+      return
+    }
+
+    die(`unknown keys command: ${sub} (list|rotate)`)
+  }
+  finally {
+    await store.close()
+  }
+}
+
 export interface RunOptions {
   argv?: string[]
   log?: (s: string) => void
@@ -241,6 +333,10 @@ export async function run(opts: RunOptions = {}): Promise<number> {
     switch (command) {
       case 'user':
         await userCommand(args, log)
+        return 0
+
+      case 'keys':
+        await keysCommand(args, log)
         return 0
 
       case 'migrate': {
@@ -276,6 +372,8 @@ export async function run(opts: RunOptions = {}): Promise<number> {
       // Kept so `handroll create kc` still does the obvious thing.
       case 'create':
       case 'set-password':
+      case 'set-email':
+      case 'set-name':
       case 'reset-totp':
       case 'disable':
       case 'delete':

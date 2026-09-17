@@ -94,3 +94,21 @@ export async function deleteUser(store: PostgresStore, user: UserRow): Promise<v
   await sql`DELETE FROM ${store.schemaRef()}.login_attempts WHERE username = ${user.username}`
   await sql`DELETE FROM ${store.schemaRef()}.users WHERE id = ${user.id}`
 }
+
+/**
+ * The `email` and `name` columns exist so an id_token can carry those claims
+ * without Google in the picture. Neither is a credential and neither is ever
+ * treated as verified — `email_verified` is only true for an address a
+ * provider vouched for. Pass an empty string to clear one.
+ */
+export async function setEmail(store: PostgresStore, user: UserRow, email: string): Promise<void> {
+  const sql = store.sql()
+  const value = email.trim().toLowerCase() || null
+  await sql`UPDATE ${store.schemaRef()}.users SET email = ${value} WHERE id = ${user.id}`
+}
+
+export async function setName(store: PostgresStore, user: UserRow, name: string): Promise<void> {
+  const sql = store.sql()
+  const value = name.trim().slice(0, 200) || null
+  await sql`UPDATE ${store.schemaRef()}.users SET name = ${value} WHERE id = ${user.id}`
+}

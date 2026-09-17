@@ -24,6 +24,9 @@ export {
   DEFAULT_LOCKOUT,
   DEFAULT_REDIRECT_ORIGINS,
   DEFAULT_SCOPES,
+  OIDC_SCOPE,
+  OIDC_SCOPES,
+  allScopes,
   buildGoogleConfig,
   parseAllowedEmails,
   parseOrigins,
@@ -55,6 +58,7 @@ export type {
   FederatedIdentity,
   NewToken,
   SessionRecord,
+  SigningKeyRecord,
   Store,
   TokenRecord,
   TotpRecord,
@@ -169,7 +173,76 @@ export {
 export { formatScope, parseScope, scopesCover } from './oauth/scopes.js'
 export type { ScopeParse } from './oauth/scopes.js'
 
-export { authorizationServerMetadata, protectedResourceMetadata } from './oauth/metadata.js'
+export {
+  CLAIMS_SUPPORTED,
+  authorizationServerMetadata,
+  openidProviderMetadata,
+  protectedResourceMetadata,
+} from './oauth/metadata.js'
+
+// ── OpenID Connect ────────────────────────────────────────────────────
+
+export {
+  AUTH_METHOD_BASIC,
+  AUTH_METHOD_NONE,
+  AUTH_METHOD_POST,
+  CLIENT_AUTH_METHODS,
+  CONFIDENTIAL_METHODS,
+  checkClientAuth,
+  hashClientSecret,
+  isConfidentialMethod,
+  mintClientSecret,
+  parseBasicAuth,
+  readClientAuth,
+} from './oauth/clientauth.js'
+export type { AuthenticatableClient, ClientAuthAttempt, ClientAuthResult } from './oauth/clientauth.js'
+
+export {
+  PROMPT_VALUES,
+  evaluatePrompt,
+  maxAgeExceeded,
+  parseMaxAge,
+  parsePrompt,
+  returnToWithoutForcedLogin,
+} from './oauth/prompt.js'
+export type { PromptAction, PromptParse, PromptSituation, PromptValue } from './oauth/prompt.js'
+
+export {
+  ID_TOKEN_TTL_MS,
+  atHash,
+  buildIdTokenClaims,
+  buildProfileClaims,
+  unixTime,
+} from './oidc/claims.js'
+export type { IdTokenInput, ProfileClaims } from './oidc/claims.js'
+
+export {
+  KEY_SEAL_PURPOSE,
+  RETIRED_PUBLISH_MS,
+  SIGNING_ALG,
+  currentSigningKey,
+  generateSigningKey,
+  jwksDocument,
+  kidFor,
+  publicJwkOf,
+  publishable,
+  resetKeyCache,
+  rotateSigningKey,
+} from './oidc/keys.js'
+export type { GeneratedKey } from './oidc/keys.js'
+
+export { issueIdToken, profileFor, signIdToken, verifyOurIdToken } from './oidc/idtoken.js'
+export type { IdTokenCheck, IssueIdTokenOptions } from './oidc/idtoken.js'
+
+export {
+  parsePostLogoutRedirectUris,
+  postLogoutRedirect,
+  postLogoutUriAllowed,
+} from './oidc/logout.js'
+export type { PostLogoutParse } from './oidc/logout.js'
+
+export { userInfoFor } from './oidc/userinfo.js'
+export type { UserInfoResult } from './oidc/userinfo.js'
 
 export { mintDcrClientId, redirectUriMatches, resolveClient } from './oauth/clients.js'
 export type { ResolveResult, ResolvedClient } from './oauth/clients.js'
@@ -188,16 +261,17 @@ export {
 export type { AuthorizeParams, ValidatedAuthorize } from './oauth/authorize.js'
 
 export { handleRevoke, handleTokenRequest } from './oauth/token.js'
-export type { TokenResult, TokenSuccess } from './oauth/token.js'
+export type { RevokeResult, TokenFailure, TokenResult, TokenSuccess } from './oauth/token.js'
 
 export { getSession, requireBearer, requireSession } from './resource/index.js'
 export type { AuthContext, RequireBearerOptions } from './resource/index.js'
 
-export { createUi, defaultUi, escapeHtml } from './ui/index.js'
+export { DEFAULT_SCOPE_COPY, createUi, defaultUi, escapeHtml } from './ui/index.js'
 export type {
   ConsentPageOptions,
   LoginPageOptions,
   LoginProvider,
+  SignedOutPageOptions,
   Ui,
   UiPalette,
   UiTheme,

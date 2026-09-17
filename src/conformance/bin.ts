@@ -33,6 +33,12 @@ options:
   --google-base <url>     also check the "Continue with Google" start route
   --session-cookie <name> name of the session cookie (default: c4_auth)
   --scope <s>             space- or comma-separated scopes to ask for
+  --oidc                  force the OpenID Connect section on (default: on when
+                          discovery advertises the openid scope). It drives the
+                          server with openid-client as a real relying party:
+                          id_token, userinfo, prompt, max_age, end_session and
+                          key rotation.
+  --no-oidc               skip it
   --help                  this
 
 exit code is 0 when every check passes.
@@ -74,6 +80,7 @@ const result = await runConformance({
   googleBase: values['google-base'],
   sessionCookie: values['session-cookie'],
   scopes: values.scope ? values.scope.split(/[\s,]+/).filter(Boolean) : undefined,
+  oidc: flags.has('oidc') ? true : (flags.has('no-oidc') ? false : undefined),
 })
 
 process.exit(result.passed ? 0 : 1)

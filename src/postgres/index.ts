@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url'
 import postgres from 'postgres'
 import type {
   AuthEvent, AuthUser, ClientKind, ClientRecord, CodeRecord, FederatedIdentity, NewToken,
-  SessionRecord, Store, TokenRecord, TotpRecord,
+  SessionRecord, SigningKeyRecord, Store, TokenRecord, TotpRecord,
 } from '../store/index.js'
 
 export const DEFAULT_SCHEMA = 'auth'
@@ -34,6 +34,7 @@ const TABLES = [
   'oauth_tokens',
   'auth_events',
   'federated_identities',
+  'signing_keys',
 ]
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -96,6 +97,8 @@ function toUser(r: any): AuthUser {
     passwordHash: r.password_hash,
     disabled: r.disabled,
     createdAt: r.created_at,
+    email: r.email ?? null,
+    name: r.name ?? null,
   }
 }
 
@@ -119,6 +122,8 @@ function toClient(r: any): ClientRecord {
     name: r.name,
     redirectUris: asArray(r.redirect_uris),
     tokenEndpointAuthMethod: r.token_endpoint_auth_method,
+    clientSecretHash: r.client_secret_hash ?? null,
+    postLogoutRedirectUris: asArray(r.post_logout_redirect_uris),
     metadata: asObject(r.metadata),
     fetchedAt: r.fetched_at,
     createdAt: r.created_at,
@@ -136,9 +141,24 @@ function toCode(r: any): CodeRecord {
     codeChallenge: r.code_challenge,
     codeChallengeMethod: r.code_challenge_method,
     resource: r.resource,
+    nonce: r.nonce ?? null,
+    authTime: r.auth_time ?? null,
+    sid: r.sid ?? null,
     expiresAt: r.expires_at,
     usedAt: r.used_at,
     createdAt: r.created_at,
+  }
+}
+
+function toSigningKey(r: any): SigningKeyRecord {
+  return {
+    kid: r.kid,
+    alg: r.alg,
+    publicJwk: asObject(r.public_jwk),
+    privateEnc: r.private_enc,
+    createdAt: r.created_at,
+    retiredAt: r.retired_at,
+    isCurrent: r.is_current,
   }
 }
 
@@ -152,6 +172,8 @@ function toToken(r: any): TokenRecord {
     resource: r.resource,
     familyId: r.family_id,
     parentId: r.parent_id,
+    authTime: r.auth_time ?? null,
+    sid: r.sid ?? null,
     expiresAt: r.expires_at,
     revokedAt: r.revoked_at,
     createdAt: r.created_at,
@@ -305,6 +327,23 @@ export class PostgresStore implements Store {
     }
   }
 
+  async listFederatedIdentities(userId: string): Promise<FederatedIdentity[]> {
+    const s = this.db()
+    const rows = await s`
+      SELECT * FROM ${this.ns()}.federated_identities
+       WHERE user_id = ${userId}
+       ORDER BY linked_at`
+    return rows.map(r => ({
+      provider: r.provider,
+      subject: r.subject,
+      userId: r.user_id,
+      email: r.email,
+      emailVerified: r.email_verified,
+      linkedAt: r.linked_at,
+      lastLoginAt: r.last_login_at,
+    }))
+  }
+
   async upsertFederatedIdentity(row: {
     provider: string
     subject: string
@@ -368,22 +407,28 @@ export class PostgresStore implements Store {
     name: string | null
     redirectUris: string[]
     tokenEndpointAuthMethod: string
+    clientSecretHash?: string | null
+    postLogoutRedirectUris?: string[]
     metadata: Record<string, any>
     fetchedAt: Date | null
   }): Promise<ClientRecord> {
     const s = this.db()
     const rows = await s`
       INSERT INTO ${this.ns()}.oauth_clients
-        (client_id, kind, name, redirect_uris, token_endpoint_auth_method, metadata, fetched_at)
+        (client_id, kind, name, redirect_uris, token_endpoint_auth_method,
+         client_secret_hash, post_logout_redirect_uris, metadata, fetched_at)
       VALUES (
         ${row.clientId}, ${row.kind}, ${row.name},
         ${s.json(row.redirectUris)}, ${row.tokenEndpointAuthMethod},
+        ${row.clientSecretHash ?? null}, ${s.json(row.postLogoutRedirectUris ?? [])},
         ${s.json(row.metadata)}, ${row.fetchedAt}
       )
       ON CONFLICT (client_id) DO UPDATE SET
         name = EXCLUDED.name,
         redirect_uris = EXCLUDED.redirect_uris,
         token_endpoint_auth_method = EXCLUDED.token_endpoint_auth_method,
+        client_secret_hash = EXCLUDED.client_secret_hash,
+        post_logout_redirect_uris = EXCLUDED.post_logout_redirect_uris,
         metadata = EXCLUDED.metadata,
         fetched_at = EXCLUDED.fetched_at
       RETURNING *`
@@ -424,11 +469,12 @@ export class PostgresStore implements Store {
     const s = this.db()
     await s`
       INSERT INTO ${this.ns()}.oauth_codes
-        (code_hash, client_id, user_id, redirect_uri, scopes, code_challenge, code_challenge_method, resource, expires_at)
+        (code_hash, client_id, user_id, redirect_uri, scopes, code_challenge, code_challenge_method,
+         resource, nonce, auth_time, sid, expires_at)
       VALUES (
         ${row.codeHash}, ${row.clientId}, ${row.userId}, ${row.redirectUri},
         ${s.json(row.scopes)}, ${row.codeChallenge}, ${row.codeChallengeMethod},
-        ${row.resource}, ${row.expiresAt}
+        ${row.resource}, ${row.nonce}, ${row.authTime}, ${row.sid}, ${row.expiresAt}
       )`
   }
 
@@ -453,10 +499,12 @@ export class PostgresStore implements Store {
     const s = this.db()
     const rows = await s`
       INSERT INTO ${this.ns()}.oauth_tokens
-        (kind, token_hash, user_id, client_id, scopes, resource, family_id, parent_id, expires_at)
+        (kind, token_hash, user_id, client_id, scopes, resource, family_id, parent_id,
+         auth_time, sid, expires_at)
       VALUES (
         ${row.kind}, ${row.tokenHash}, ${row.userId}, ${row.clientId},
-        ${s.json(row.scopes)}, ${row.resource}, ${row.familyId}, ${row.parentId}, ${row.expiresAt}
+        ${s.json(row.scopes)}, ${row.resource}, ${row.familyId}, ${row.parentId},
+        ${row.authTime}, ${row.sid}, ${row.expiresAt}
       )
       RETURNING *`
     return toToken(rows[0])
@@ -486,6 +534,42 @@ export class PostgresStore implements Store {
   async touchToken(id: string): Promise<void> {
     const s = this.db()
     await s`UPDATE ${this.ns()}.oauth_tokens SET last_used_at = now() WHERE id = ${id}`
+  }
+
+  // ── signing keys ────────────────────────────────────────────────────
+
+  async listSigningKeys(): Promise<SigningKeyRecord[]> {
+    const s = this.db()
+    const rows = await s`SELECT * FROM ${this.ns()}.signing_keys ORDER BY created_at DESC`
+    return rows.map(toSigningKey)
+  }
+
+  async insertSigningKey(row: Omit<SigningKeyRecord, 'createdAt' | 'retiredAt'>): Promise<SigningKeyRecord> {
+    const s = this.db()
+    const rows = await s`
+      INSERT INTO ${this.ns()}.signing_keys (kid, alg, public_jwk, private_enc, is_current)
+      VALUES (${row.kid}, ${row.alg}, ${s.json(row.publicJwk)}, ${row.privateEnc}, ${row.isCurrent})
+      ON CONFLICT (kid) DO NOTHING
+      RETURNING *`
+    if (rows[0]) return toSigningKey(rows[0])
+    const existing = await s`SELECT * FROM ${this.ns()}.signing_keys WHERE kid = ${row.kid}`
+    return toSigningKey(existing[0])
+  }
+
+  async markSigningKeyCurrent(kid: string): Promise<void> {
+    const s = this.db()
+    await s`
+      UPDATE ${this.ns()}.signing_keys
+         SET is_current = (kid = ${kid})
+       WHERE is_current OR kid = ${kid}`
+  }
+
+  async retireSigningKey(kid: string): Promise<void> {
+    const s = this.db()
+    await s`
+      UPDATE ${this.ns()}.signing_keys
+         SET retired_at = COALESCE(retired_at, now()), is_current = false
+       WHERE kid = ${kid}`
   }
 
   // ── audit ───────────────────────────────────────────────────────────
