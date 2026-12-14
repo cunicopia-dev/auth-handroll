@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "description": "A hand-rolled OAuth 2.1 authorization server and OpenID Provider for a single-user app: standalone, or embedded in Nuxt/Nitro.",
-  "license": "UNLICENSED",
+  "license": "Apache-2.0",
   "engines": {
     "node": ">=22"
   },

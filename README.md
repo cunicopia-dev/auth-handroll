@@ -572,3 +572,8 @@ enrolment prints a scannable QR when `qrencode` is installed.
 - **No rate limiting worth the name.** The lockout window and the registration
   budget stop a table filling with junk; they are not a defence against someone
   who wants to be a nuisance. Put it behind something that is.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+If you build on auth-handroll, keep the NOTICE with your copy.
