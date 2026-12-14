@@ -1,7 +1,6 @@
 {
   "name": "auth-handroll",
   "version": "0.3.0",
-  "private": true,
   "type": "module",
   "description": "A hand-rolled OAuth 2.1 authorization server and OpenID Provider for a single-user app: standalone, or embedded in Nuxt/Nitro.",
   "license": "Apache-2.0",
@@ -41,13 +40,14 @@
     "./package.json": "./package.json"
   },
   "bin": {
-    "handroll": "./dist/cli/bin.js",
-    "handroll-conform": "./dist/conformance/bin.js"
+    "handroll": "dist/cli/bin.js",
+    "handroll-conform": "dist/conformance/bin.js"
   },
   "files": [
     "dist",
     "migrations",
-    "README.md"
+    "README.md",
+    "NOTICE"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
